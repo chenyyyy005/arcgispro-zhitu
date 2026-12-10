@@ -1,0 +1,7 @@
+{
+  "arcgis_pro_dir": "<optional-path-to-arcgis-pro-install>",
+  "arcgis_pro_python": "<optional-path-to-arcgispro-py3-python.exe>",
+  "output_policy": {
+    "save_under_experiment_dir": true
+  }
+}

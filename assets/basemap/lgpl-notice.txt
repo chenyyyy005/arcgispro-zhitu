@@ -1,0 +1,23 @@
+LGPL-3.0 协议声明
+
+本 skill 的部分内容(URL 模板、lyrx JSON 结构、Wayback 时间点解析逻辑)提炼自
+CCTool 项目(https://github.com/...,LGPL-3.0 许可)的以下资源:
+
+- Scripts/MapMenu/AddHistoryMap.xaml.cs(Esri Wayback 历史影像加载)
+- Scripts/MapMenu/AddMapServer.xaml.cs(预置底图加载)
+- Data/Layers/ImageLayer/*.lyrx(各底图的图层文件模板)
+
+按 LGPL-3.0 要求声明:
+- 本 skill 的脚本(list_wayback_dates.py / load_wayback_history.py /
+  generate_basemap_lyrx.py)是用 Python 对 CCTool 的 C# 算法思想的**重新实现**,
+  未直接搬运 CCTool 的源代码。算法思想(如 WMTS Capabilities XML 的 Layer
+  节点遍历 + Wayback 日期正则提取 + CIMWMTSServiceConnection JSON 构造)不
+  受版权保护。
+- lyrx 模板文件(assets/lyrx-templates/)的 JSON 结构参照 CCTool 的 lyrx 重新
+  编写,Key 一律用 __API_KEY__ 占位符(未保留任何 CCTool 作者的真实 Key)。
+- 各在线底图服务(天地图/高德/MapBox/Google/Esri)的使用须遵守其各自服务条款。
+
+CCTool 原始版权声明:
+  Copyright (c) CCTool contributors. Licensed under LGPL-3.0.
+
+LGPL-3.0 完整文本:https://www.gnu.org/licenses/lgpl-3.0.html

@@ -1,0 +1,69 @@
+{
+  "type" : "CIMLayerDocument",
+  "version" : "3.0.0",
+  "build" : 36056,
+  "layers" : [
+    "CIMPATH=__/gaode_img.json"
+  ],
+  "layerDefinitions" : [
+    {
+      "type" : "CIMTiledServiceLayer",
+      "name" : "高德影像",
+      "uRI" : "CIMPATH=__/gaode_img.json",
+      "sourceModifiedTime" : { "type" : "TimeInstant" },
+      "useSourceMetadata" : true,
+      "description" : "高德影像(GCJ-02偏移,工程测绘慎用)。瓦片直连不强校验Key",
+      "layerElevation" : {
+        "type" : "CIMLayerElevationSurface",
+        "elevationSurfaceLayerURI" : "CIMPATH=__/ground_surface.json"
+      },
+      "layerType" : "Operational",
+      "showLegends" : true,
+      "visibility" : true,
+      "displayCacheType" : "Permanent",
+      "maxDisplayCacheAge" : 5,
+      "showPopups" : true,
+      "serviceLayerID" : -1,
+      "refreshRate" : -1,
+      "refreshRateUnit" : "esriTimeUnitsSeconds",
+      "blendingMode" : "Alpha",
+      "allowDrapingOnIntegratedMesh" : false,
+      "serviceConnection" : {
+        "type" : "CIMStandardServiceConnection",
+        "description" : "高德影像",
+        "serviceType" : "1",
+        "url" : "https://webst01.is.autonavi.com/appmaptile?style=6&x={col}&y={row}&z={level}"
+      },
+      "transparentColor" : { "type" : "CIMRGBColor", "values" : [0, 0, 0, 100] },
+      "backgroundColor" : { "type" : "CIMRGBColor", "values" : [0, 0, 0, 100] }
+    }
+  ],
+  "rGBColorProfile" : "sRGB IEC61966-2.1",
+  "cMYKColorProfile" : "U.S. Web Coated (SWOP) v2",
+  "elevationSurfaceLayerDefinitions" : [
+    {
+      "type" : "CIMElevationSurfaceLayer",
+      "name" : "Ground",
+      "uRI" : "CIMPATH=__/ground_surface.json",
+      "sourceModifiedTime" : { "type" : "TimeInstant" },
+      "useSourceMetadata" : true,
+      "description" : "Ground",
+      "expanded" : true,
+      "layerType" : "Operational",
+      "showLegends" : false,
+      "visibility" : true,
+      "displayCacheType" : "Permanent",
+      "maxDisplayCacheAge" : 5,
+      "showPopups" : true,
+      "serviceLayerID" : -1,
+      "refreshRate" : -1,
+      "refreshRateUnit" : "esriTimeUnitsSeconds",
+      "blendingMode" : "Alpha",
+      "allowDrapingOnIntegratedMesh" : true,
+      "elevationMode" : "BaseGlobeSurface",
+      "verticalExaggeration" : 1,
+      "color" : { "type" : "CIMRGBColor", "values" : [255, 255, 255, 100] },
+      "surfaceTINShadingMode" : "Smooth"
+    }
+  ]
+}

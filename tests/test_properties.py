@@ -1,0 +1,1475 @@
+# -*- coding: utf-8 -*-
+"""Deterministic property-based regression tests for ArcGIS_Pro制图.
+
+Uses Python 3 standard library only (no ArcPy / Pillow / third-party deps).
+Run with:
+    PYTHONPYCACHEPREFIX=%TEMP%\\pycache_prop py -3 -m unittest discover -s tests -v
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import importlib.util
+import io
+import json
+import math
+import os
+import random
+import re
+import runpy
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SEED = 20261210
+SKILL_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = SKILL_ROOT / "scripts"
+THEMES_DIR = SKILL_ROOT / "assets" / "poster_theme" / "themes"
+
+HEX6_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
+
+def _load_module(name: str, path: Path, extra_sys_modules: dict[str, object] | None = None):
+    """Load a Python module from file path with optional temporary sys.modules stubs."""
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load module {name} from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    with mock.patch.dict(sys.modules, extra_sys_modules or {}):
+        spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_arcpy_stub() -> types.ModuleType:
+    """Create a minimal stdlib-only arcpy module stub for pure-Python test runs."""
+    arcpy_mod = types.ModuleType("arcpy")
+    arcpy_mod.mp = types.SimpleNamespace()
+    arcpy_mod.da = types.SimpleNamespace()
+    arcpy_mod.management = types.SimpleNamespace()
+    arcpy_mod.analysis = types.SimpleNamespace()
+    arcpy_mod.cim = types.SimpleNamespace()
+    arcpy_mod.sa = types.SimpleNamespace()
+    arcpy_mod.env = types.SimpleNamespace(workspace="", overwriteOutput=True)
+    return arcpy_mod
+
+
+def _rand_token(rng: random.Random, min_len: int = 12, max_len: int = 32) -> str:
+    alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+    return "".join(rng.choice(alphabet) for _ in range(rng.randint(min_len, max_len)))
+
+
+def _rand_unicode_relpath(rng: random.Random) -> str:
+    parts_pool = [
+        "参考 资料",
+        "arcgis pro 作业",
+        "地形_图件",
+        "dir with spaces",
+        "中文-目录(测试)",
+        "missing_sub",
+        "αβγ_data",
+    ]
+    depth = rng.randint(1, 3)
+    segs = [rng.choice(parts_pool) + f"_{rng.randint(100, 9999)}" for _ in range(depth)]
+    return os.path.join(*segs)
+
+
+class TestLoadLocalConfigProperties(unittest.TestCase):
+    """Property 1: load_local_config.py deletion-safety & zero-config."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = _load_module(
+            "prop_load_local_config",
+            SCRIPTS_DIR / "core" / "load_local_config.py",
+        )
+
+    def _run_main(self, argv: list[str], env_overrides: dict[str, str | None]):
+        clean_env = {
+            "ARCGIS_PRO_CARTOGRAPHY_CONFIG": "",
+            "ARCGIS_PRO_PYTHON": "",
+            "ARCGIS_PRO_DIR": "",
+            "ARCGIS_MCP_CONFIG": "",
+        }
+        clean_env.update(env_overrides)
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {k: v for k, v in clean_env.items() if v is not None}, clear=False):
+            for k, v in clean_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+            with contextlib.redirect_stdout(buf):
+                rc = self.mod.main(argv)
+        self.assertEqual(rc, 0, f"Expected exit 0 for argv={argv}")
+        data = json.loads(buf.getvalue())
+        self.assertIsInstance(data, dict)
+        return data
+
+    def test_fuzz_missing_config_zero_config_and_non_windows_safety(self):
+        rng = random.Random(SEED + 101)
+        pro_dir, pro_py, pro_src = self.mod.discover_arcgis_pro()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in range(25):
+                missing_cfg = os.path.join(tmp, _rand_unicode_relpath(rng), "config.json")
+                self.assertFalse(os.path.exists(missing_cfg))
+                if i % 2 == 0:
+                    report = self._run_main(["--config", missing_cfg, "--check"], {})
+                else:
+                    report = self._run_main(["--check"], {"ARCGIS_PRO_CARTOGRAPHY_CONFIG": missing_cfg})
+
+                self.assertFalse(report["config_exists"])
+                self.assertNotIn("reference_dirs", report)
+                if pro_py:
+                    self.assertTrue(report["arcgis_pro_python_ready"])
+                    self.assertEqual(report["arcgis_pro_python"], pro_py)
+                    self.assertEqual(report["discovery_source"], pro_src)
+                    self.assertEqual(report["warnings"], [])
+                else:
+                    self.assertFalse(report["arcgis_pro_python_ready"])
+
+            # Non-Windows simulation: winreg unavailable + no common Pro dirs -> never crashes
+            missing_cfg = os.path.join(tmp, "non_win", "config.json")
+            with mock.patch.dict(sys.modules, {"winreg": None}), \
+                 mock.patch.object(self.mod, "COMMON_PRO_DIRS", ()):
+                report = self._run_main(["--config", missing_cfg, "--check"], {})
+            self.assertFalse(report["config_exists"])
+            self.assertFalse(report["arcgis_pro_python_ready"])
+            self.assertIsNone(report["discovery_source"])
+
+    def test_fuzz_deleted_reference_dirs_silent_and_strict(self):
+        rng = random.Random(SEED + 102)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_py = Path(tmp) / "fake_pro_python.exe"
+            fake_py.write_text("", encoding="utf-8")
+
+            for i in range(30):
+                n_refs = rng.randint(0, 5)
+                refs = [os.path.join(tmp, "deleted", _rand_unicode_relpath(rng)) for _ in range(n_refs)]
+                cfg_obj: dict[str, object] = {"arcgis_pro_python": str(fake_py)}
+                if i % 6 != 0:  # Also test completely absent reference_dirs key
+                    cfg_obj["reference_dirs"] = refs
+                cfg_path = Path(tmp) / f"cfg_{i}.json"
+                cfg_path.write_text(json.dumps(cfg_obj, ensure_ascii=False), encoding="utf-8")
+
+                # Default mode: zero warnings even when all reference_dirs were deleted
+                report = self._run_main(["--config", str(cfg_path), "--check"], {})
+                self.assertTrue(report["config_exists"])
+                self.assertTrue(report["arcgis_pro_python_ready"])
+                self.assertEqual(report["warnings"], [])
+                if "reference_dirs" not in cfg_obj or n_refs == 0:
+                    self.assertNotIn("reference_dirs", report)
+                else:
+                    self.assertEqual(len(report["reference_dirs"]), n_refs)
+                    for entry in report["reference_dirs"]:
+                        self.assertFalse(entry["exists"])
+
+                # --strict-refs mode: warns for missing reference_dirs, still exits 0
+                strict_report = self._run_main(["--config", str(cfg_path), "--check", "--strict-refs"], {})
+                if "reference_dirs" in cfg_obj and n_refs > 0:
+                    self.assertEqual(len(strict_report["warnings"]), n_refs)
+                else:
+                    self.assertEqual(strict_report["warnings"], [])
+
+    def test_fuzz_env_vars_and_corrupt_configs(self):
+        rng = random.Random(SEED + 103)
+        with tempfile.TemporaryDirectory() as tmp:
+            valid_py = Path(tmp) / "env_python.exe"
+            valid_py.write_text("", encoding="utf-8")
+            missing_cfg = os.path.join(tmp, "absent_config.json")
+
+            # Valid ARCGIS_PRO_PYTHON env var
+            rep_valid = self._run_main(
+                ["--config", missing_cfg, "--check"],
+                {"ARCGIS_PRO_PYTHON": str(valid_py)},
+            )
+            self.assertTrue(rep_valid["arcgis_pro_python_ready"])
+            self.assertEqual(rep_valid["arcgis_pro_python"], str(valid_py))
+            self.assertEqual(rep_valid["discovery_source"], "env")
+            self.assertEqual(rep_valid["warnings"], [])
+
+            # Fuzz invalid ARCGIS_PRO_PYTHON & ARCGIS_PRO_DIR env vars -> explicit warning, exit 0
+            for _ in range(10):
+                bad_py = os.path.join(tmp, "no_such_py", _rand_unicode_relpath(rng), "python.exe")
+                bad_dir = os.path.join(tmp, "no_such_dir", _rand_unicode_relpath(rng))
+                rep_bad = self._run_main(
+                    ["--config", missing_cfg, "--check"],
+                    {"ARCGIS_PRO_PYTHON": bad_py, "ARCGIS_PRO_DIR": bad_dir},
+                )
+                joined = "\n".join(rep_bad["warnings"])
+                self.assertIn("ARCGIS_PRO_PYTHON", joined)
+                self.assertIn("ARCGIS_PRO_DIR", joined)
+
+            # Corrupt / non-UTF-8 / non-dict JSON configs -> never crash, always exit 0
+            corrupt_payloads = [
+                b"\xff\xfe\x00\x80invalid-utf8",
+                b"{not valid json",
+                b'["array", "not", "object"]',
+                b"12345",
+            ]
+            for idx, raw in enumerate(corrupt_payloads):
+                p = Path(tmp) / f"corrupt_{idx}.json"
+                p.write_bytes(raw)
+                rep = self._run_main(["--config", str(p), "--check"], {})
+                self.assertTrue(rep["config_exists"])
+                self.assertTrue(len(rep["warnings"]) >= 1)
+
+
+class TestGenerateBasemapLyrxProperties(unittest.TestCase):
+    """Property 2: generate_basemap_lyrx.py secret non-leakage & URL canonicalization."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = _load_module(
+            "prop_generate_basemap_lyrx",
+            SCRIPTS_DIR / "basemap" / "generate_basemap_lyrx.py",
+        )
+
+    def _run_cli(self, argv: list[str], env_overrides: dict[str, str]):
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        clean_env = {
+            "TIANDITU_KEY": "",
+            "MAPBOX_ACCESS_TOKEN": "",
+            "MAPBOX_TOKEN": "",
+            "AMAP_KEY": "",
+            "GAODE_KEY": "",
+        }
+        clean_env.update(env_overrides)
+        exit_code = 0
+        with mock.patch.dict(os.environ, clean_env, clear=False), \
+             mock.patch.object(sys, "argv", ["generate_basemap_lyrx.py"] + argv), \
+             contextlib.redirect_stdout(out_buf), \
+             contextlib.redirect_stderr(err_buf):
+            try:
+                self.mod.main()
+            except SystemExit as exc:
+                exit_code = exc.code if isinstance(exc.code, int) else 1
+        return exit_code, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_fuzz_secret_non_leakage_across_tianditu_mapbox_gaode(self):
+        rng = random.Random(SEED + 201)
+        presets = [
+            (bid, "TIANDITU_KEY")
+            for bid in self.mod.BASEMAP_PRESETS
+            if bid.startswith("tianditu_")
+        ] + [
+            (bid, "MAPBOX_ACCESS_TOKEN")
+            for bid in self.mod.BASEMAP_PRESETS
+            if bid.startswith("mapbox_")
+        ] + [
+            (bid, "AMAP_KEY")
+            for bid in self.mod.BASEMAP_PRESETS
+            if bid.startswith("gaode_")
+        ]
+        self.assertGreaterEqual(len(presets), 9)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in range(36):
+                bid, env_var = presets[i % len(presets)]
+                secret = f"SECRET_{_rand_token(rng, 16, 28)}"
+                out_path = os.path.join(tmp, f"{bid}_{i}.lyrx")
+
+                rc, stdout, stderr = self._run_cli(
+                    ["--basemap", bid, "-o", out_path],
+                    {env_var: secret},
+                )
+                self.assertEqual(rc, 0, f"Failed for {bid}: stderr={stderr}")
+                self.assertNotIn(secret, stdout, f"Secret leaked to stdout for {bid}")
+                self.assertNotIn(secret, stderr, f"Secret leaked to stderr for {bid}")
+
+                raw_text = Path(out_path).read_text(encoding="utf-8")
+                doc = json.loads(raw_text)
+                self.assertEqual(doc["type"], "CIMLayerDocument")
+                conn = doc["layerDefinitions"][0]["serviceConnection"]
+                url = conn["url"]
+
+                if self.mod.BASEMAP_PRESETS[bid]["needs_key"]:
+                    self.assertIn(secret, url, f"Key not injected into URL for {bid}")
+                    self.assertNotIn("__API_KEY__", raw_text)
+                else:
+                    self.assertNotIn("__API_KEY__", raw_text)
+
+            # Missing key on needs_key=True preset fails cleanly with exit 2
+            for bid in ("tianditu_img", "mapbox_img"):
+                out_path = os.path.join(tmp, f"missing_{bid}.lyrx")
+                rc, stdout, stderr = self._run_cli(["--basemap", bid, "-o", out_path], {})
+                self.assertEqual(rc, 2)
+                self.assertNotIn("Traceback", stderr)
+                self.assertFalse(os.path.exists(out_path))
+
+    def test_esri_url_canonicalization_and_subdomain_fuzz(self):
+        rng = random.Random(SEED + 202)
+        esri_ids = [bid for bid in self.mod.BASEMAP_PRESETS if bid.startswith("esri_")]
+        self.assertGreaterEqual(len(esri_ids), 6)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for bid in esri_ids:
+                preset_url = self.mod.BASEMAP_PRESETS[bid]["url"]
+                self.assertIn("server.arcgisonline.com", preset_url)
+                self.assertNotIn("services.arcgisonline.com", preset_url)
+
+                out_path = os.path.join(tmp, f"{bid}.lyrx")
+                rc, stdout, stderr = self._run_cli(["--basemap", bid, "-o", out_path], {})
+                self.assertEqual(rc, 0, f"Failed for {bid}: {stderr}")
+                raw = Path(out_path).read_text(encoding="utf-8")
+                doc = json.loads(raw)
+                self.assertIn("server.arcgisonline.com", raw)
+                self.assertNotIn("services.arcgisonline.com", raw)
+                conn = doc["layerDefinitions"][0]["serviceConnection"]
+                self.assertIn("server.arcgisonline.com", conn["url"])
+
+            # Fuzz --subdomain replacement on tianditu & gaode
+            for _ in range(10):
+                tdt_num = str(rng.randint(1, 7))
+                out_tdt = os.path.join(tmp, f"tdt_sub_{tdt_num}.lyrx")
+                rc, _, err = self._run_cli(
+                    ["--basemap", "tianditu_vec", "--subdomain", tdt_num, "-o", out_tdt],
+                    {"TIANDITU_KEY": "fake_key_sub_test"},
+                )
+                self.assertEqual(rc, 0, err)
+                doc = json.loads(Path(out_tdt).read_text(encoding="utf-8"))
+                self.assertIn(f"//t{tdt_num}.tianditu.gov.cn/", doc["layerDefinitions"][0]["serviceConnection"]["url"])
+
+    def test_all_xyz_presets_emit_level_col_row_never_raw_zxy(self):
+        """CE-2: All standard XYZ presets (especially mapbox_*) normalize {z}/{x}/{y} -> {level}/{col}/{row}."""
+        xyz_presets = [
+            bid for bid, cfg in self.mod.BASEMAP_PRESETS.items()
+            if cfg.get("url_type") == "standard"
+        ]
+        self.assertIn("mapbox_img", xyz_presets)
+        with tempfile.TemporaryDirectory() as tmp:
+            for bid in xyz_presets:
+                out_path = os.path.join(tmp, f"xyz_{bid}.lyrx")
+                env = {
+                    "TIANDITU_KEY": "fake_tdt_ce2",
+                    "MAPBOX_ACCESS_TOKEN": "fake_mb_ce2",
+                    "AMAP_KEY": "fake_amap_ce2",
+                }
+                rc, _, err = self._run_cli(["--basemap", bid, "-o", out_path], env)
+                self.assertEqual(rc, 0, f"Preset {bid} failed: {err}")
+                doc = json.loads(Path(out_path).read_text(encoding="utf-8"))
+                url = doc["layerDefinitions"][0]["serviceConnection"]["url"]
+                for raw_tok in ("{z}", "{x}", "{y}"):
+                    self.assertNotIn(raw_tok, url, f"{bid} leaked raw placeholder {raw_tok}: {url}")
+                for pro_tok in ("{level}", "{col}", "{row}"):
+                    self.assertIn(pro_tok, url, f"{bid} missing ArcGIS Pro placeholder {pro_tok}: {url}")
+
+
+class TestExportLayoutProperties(unittest.TestCase):
+    """Property 3: export_layout.py CLI & preflight contract."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = _load_module(
+            "prop_export_layout",
+            SCRIPTS_DIR / "core" / "export_layout.py",
+        )
+
+    def _make_fake_arcpy(
+        self,
+        *,
+        present_elements: set[str],
+        overflow: bool = False,
+        layout_name: str = "L1",
+    ):
+        class _CIMNorthArrow:
+            pass
+
+        class _CIMScaleBar:
+            pass
+
+        class _CIMGraticule:
+            name = "Graticule"
+
+        class _FakeLayer:
+            def __init__(self, name, broken=False):
+                self.name = name
+                self.isBroken = broken
+
+        class _FakeMap:
+            def __init__(self):
+                self.name = "Map1"
+
+            def listLayers(self):
+                return [_FakeLayer("LayerA", broken=False)]
+
+            def listTables(self):
+                return []
+
+        class _FakeFrame:
+            def __init__(self, has_grid: bool):
+                self.name = "MapFrame1"
+                self.map = _FakeMap()
+                self.camera = types.SimpleNamespace(scale=50000.0)
+                self._has_grid = has_grid
+
+            def getDefinition(self, _ver):
+                return types.SimpleNamespace(grids=[_CIMGraticule()] if self._has_grid else [])
+
+        class _FakeText:
+            def __init__(self, name, text, is_overflowing=False):
+                self.name = name
+                self.text = text
+                self.isOverflowing = is_overflowing
+
+        class _FakeSurround:
+            def __init__(self, name, cim_cls):
+                self.name = name
+                self.elementPositionX = 1.0
+                self.elementPositionY = 1.0
+                self._cim_cls = cim_cls
+
+            def getDefinition(self, _ver):
+                return self._cim_cls()
+
+        class _FakeLayout:
+            def __init__(self):
+                self.name = layout_name
+                self.pageWidth = 297.0
+                self.pageHeight = 210.0
+                self.pageUnits = "MILLIMETER"
+
+            def listElements(self, kind):
+                if kind == "MAPFRAME_ELEMENT":
+                    return [_FakeFrame(has_grid=("grid" in present_elements))]
+                if kind == "TEXT_ELEMENT":
+                    if "title" in present_elements:
+                        return [_FakeText("TitleText", "Map Title", is_overflowing=overflow)]
+                    return [_FakeText("OverflowOnly", "", is_overflowing=True)] if overflow else []
+                if kind == "LEGEND_ELEMENT":
+                    return [types.SimpleNamespace(name="Legend1")] if "legend" in present_elements else []
+                if kind == "MAPSURROUND_ELEMENT":
+                    elems = []
+                    if "north_arrow" in present_elements:
+                        elems.append(_FakeSurround("NorthArrow1", _CIMNorthArrow))
+                    if "scale_bar" in present_elements:
+                        elems.append(_FakeSurround("ScaleBar1", _CIMScaleBar))
+                    return elems
+                return []
+
+            def export(self, fmt_obj):
+                Path(fmt_obj.path).write_bytes(b"\x89PNG\r\n\x1a\nFAKE")
+
+        class _FakeExportFormat:
+            def __init__(self, fmt_name, path):
+                self.fmt_name = fmt_name
+                self.path = path
+                self.resolution = 300
+                self.embedFonts = False
+                self.outputAsImage = True
+
+        fake_arcpy = _make_arcpy_stub()
+        fake_arcpy.GetInstallInfo = lambda: {"Version": "3.7.0"}
+        fake_arcpy.mp = types.SimpleNamespace(
+            ArcGISProject=lambda _p: types.SimpleNamespace(listLayouts=lambda: [_FakeLayout()]),
+            CreateExportFormat=lambda fmt_name, path: _FakeExportFormat(fmt_name, path),
+        )
+        return fake_arcpy
+
+    def test_fuzz_require_elements_subsets_overflow_and_overwrite(self):
+        rng = random.Random(SEED + 301)
+        valid = list(self.mod.VALID_REQUIRE_ELEMENTS)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            aprx_file = Path(tmp) / "dummy.aprx"
+            aprx_file.write_bytes(b"APRX")
+
+            # Fuzz 30 random subsets of --require-elements (with spacing & case variations)
+            for _ in range(30):
+                k = rng.randint(0, len(valid))
+                subset = rng.sample(valid, k)
+                raw_spec = ", ".join(
+                    s.upper() if rng.random() < 0.3 else s for s in subset
+                )
+                argv = ["--project", str(aprx_file), "--layout", "L1", "--preflight-only"]
+                if raw_spec:
+                    argv += ["--require-elements", raw_spec]
+
+                # When all required elements exist -> succeeds cleanly
+                fake_ok = self._make_fake_arcpy(present_elements=set(subset))
+                out_buf = io.StringIO()
+                with mock.patch.object(self.mod, "arcpy", fake_ok), \
+                     mock.patch.object(sys, "argv", ["export_layout.py"] + argv), \
+                     contextlib.redirect_stdout(out_buf):
+                    self.mod.main()
+                payload = json.loads(out_buf.getvalue())
+                self.assertEqual(payload["layout"], "L1")
+                self.assertEqual(payload["warnings"], [])
+
+                # When one required element is missing -> raises ValueError
+                if subset:
+                    drop = rng.choice(subset)
+                    fake_miss = self._make_fake_arcpy(present_elements=set(subset) - {drop})
+                    with mock.patch.object(self.mod, "arcpy", fake_miss), \
+                         mock.patch.object(sys, "argv", ["export_layout.py"] + argv):
+                        with self.assertRaises(ValueError):
+                            self.mod.main()
+
+            # --allow-overflow: aborts without flag, warns and succeeds with flag
+            fake_ov = self._make_fake_arcpy(present_elements=set(valid), overflow=True)
+            base_argv = ["export_layout.py", "--project", str(aprx_file), "--layout", "L1", "--preflight-only"]
+            with mock.patch.object(self.mod, "arcpy", fake_ov), \
+                 mock.patch.object(sys, "argv", base_argv):
+                with self.assertRaises(ValueError):
+                    self.mod.main()
+
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with mock.patch.object(self.mod, "arcpy", fake_ov), \
+                 mock.patch.object(sys, "argv", base_argv + ["--allow-overflow"]), \
+                 contextlib.redirect_stdout(out_buf), \
+                 contextlib.redirect_stderr(err_buf):
+                self.mod.main()
+            ov_payload = json.loads(out_buf.getvalue())
+            self.assertEqual(len(ov_payload["warnings"]), 1)
+            self.assertIn("[WARN]", err_buf.getvalue())
+
+            # --overwrite: existing output raises FileExistsError without flag, succeeds with flag
+            out_png = Path(tmp) / "out.png"
+            out_png.write_bytes(b"OLD")
+            fake_full = self._make_fake_arcpy(present_elements=set(valid), overflow=False)
+            exp_argv = ["export_layout.py", "--project", str(aprx_file), "--layout", "L1", "--out", str(out_png)]
+            with mock.patch.object(self.mod, "arcpy", fake_full), \
+                 mock.patch.object(sys, "argv", exp_argv):
+                with self.assertRaises(FileExistsError):
+                    self.mod.main()
+
+            out_buf = io.StringIO()
+            with mock.patch.object(self.mod, "arcpy", fake_full), \
+                 mock.patch.object(sys, "argv", exp_argv + ["--overwrite"]), \
+                 contextlib.redirect_stdout(out_buf):
+                self.mod.main()
+            self.assertTrue(out_png.read_bytes().startswith(b"\x89PNG"))
+
+    def test_fuzz_invalid_require_elements_fail_cleanly(self):
+        rng = random.Random(SEED + 302)
+        valid_set = set(self.mod.VALID_REQUIRE_ELEMENTS)
+        for _ in range(25):
+            bad = "bad_" + _rand_token(rng, 3, 10).lower()
+            self.assertNotIn(bad, valid_set)
+            # Mix valid and invalid tokens
+            tokens = [rng.choice(list(valid_set)), bad] if rng.random() < 0.5 else [bad]
+            rng.shuffle(tokens)
+            err_buf = io.StringIO()
+            with mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "export_layout.py",
+                    "--project",
+                    "dummy.aprx",
+                    "--layout",
+                    "L1",
+                    "--preflight-only",
+                    "--require-elements",
+                    ",".join(tokens),
+                ],
+            ), contextlib.redirect_stderr(err_buf):
+                with self.assertRaises(SystemExit) as cm:
+                    self.mod.main()
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn(bad, err_buf.getvalue())
+            self.assertNotIn("Traceback", err_buf.getvalue())
+
+
+class TestReliefDemProperties(unittest.TestCase):
+    """Property 4: relief_dem.py adaptive breaks & global CRS bounds."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = _load_module(
+            "prop_relief_dem",
+            SCRIPTS_DIR / "location" / "relief_dem.py",
+        )
+
+    def test_fuzz_elev_breaks_flat_to_alpine(self):
+        rng = random.Random(SEED + 401)
+        scenarios: list[tuple[float, float, int]] = [
+            # Explicit edge cases
+            (10.0, 10.5, 5),      # 0.5m micro-relief flat plain
+            (0.0, 1.0, 6),        # 1.0m relief
+            (5.2, 8.7, 5),        # 3.5m relief
+            (-154.0, 50.0, 6),    # Turpan Basin negative elevation
+            (-154.0, -148.0, 5),  # All-negative gentle basin
+            (0.0, 8848.0, 6),     # Full alpine range
+            (120.0, 120.0, 5),    # Degenerate constant elevation
+        ]
+        # Fuzz 120 wide-domain ranges (flat plains 0.5..15m, hills, alpine 0..8848m)
+        for _ in range(40):
+            zmin = rng.uniform(-160.0, 500.0)
+            relief = rng.uniform(0.5, 15.0)
+            scenarios.append((zmin, zmin + relief, rng.randint(3, 8)))
+        for _ in range(40):
+            zmin = rng.uniform(-160.0, 2000.0)
+            relief = rng.uniform(15.0, 1500.0)
+            scenarios.append((zmin, zmin + relief, rng.randint(3, 8)))
+        for _ in range(40):
+            zmin = rng.uniform(-160.0, 1000.0)
+            zmax = rng.uniform(max(zmin + 500.0, 2000.0), 8848.0)
+            scenarios.append((zmin, zmax, rng.randint(3, 8)))
+
+        for zmin, zmax, n_classes in scenarios:
+            # Dense 200-sample elevation array across [zmin, zmax]
+            samples = [zmin + (zmax - zmin) * i / 199.0 for i in range(200)]
+            inner, info = self.mod.elev_breaks(samples, n_classes)
+
+            self.assertEqual(len(inner), n_classes - 1, f"Bad break count for ({zmin}, {zmax}, n={n_classes})")
+            self.assertEqual(len(set(inner)), n_classes - 1, f"Int-truncation collision: {inner}")
+            for i in range(len(inner) - 1):
+                self.assertLess(inner[i], inner[i + 1], f"Non-monotonic breaks {inner} for ({zmin}, {zmax})")
+
+            if zmax - zmin > 1e-9:
+                self.assertGreater(inner[0], zmin, f"Lowest break <= zmin: {inner} vs {zmin}")
+                self.assertLess(inner[-1], zmax, f"Highest break >= zmax: {inner} vs {zmax}")
+                # Verify every class bin is non-empty on the dense DEM
+                counts = [0] * n_classes
+                for z in samples:
+                    placed = False
+                    for bi, b in enumerate(inner):
+                        if z <= b:
+                            counts[bi] += 1
+                            placed = True
+                            break
+                    if not placed:
+                        counts[-1] += 1
+                self.assertTrue(
+                    all(c > 0 for c in counts),
+                    f"Empty class bin {counts} for ({zmin}, {zmax}), breaks={inner}, info={info}",
+                )
+
+    def test_fuzz_global_crs_bounds(self):
+        """CE-12: China CGCS2000 (4513..4533) applies ONLY inside [73.5..136.5] x [3.0..54.0]."""
+        rng = random.Random(SEED + 402)
+        # Explicit geographic counterexamples from CE-12 + exact box boundaries
+        self.assertEqual(self.mod._auto_projected_wkid(115.86, -31.95), 32750)  # Perth -> UTM 50S
+        self.assertEqual(self.mod._auto_projected_wkid(106.85, -6.21), 32748)   # Jakarta -> UTM 48S
+        self.assertEqual(self.mod._auto_projected_wkid(115.0, 62.0), 32650)     # Siberia -> UTM 50N
+        self.assertEqual(self.mod._auto_projected_wkid(103.8, 1.35), 32648)     # Singapore -> UTM 48N
+        self.assertEqual(self.mod._auto_projected_wkid(114.3, 30.6), 4526)      # Wuhan -> CGCS2000 Zone 38
+
+        boundary_coords = [
+            (-180.0, -90.0), (-180.0, 0.0), (-180.0, 90.0),
+            (180.0, -90.0), (180.0, 0.0), (180.0, 90.0),
+            (73.4999, 30.0), (73.5, 39.0), (73.5, 3.0), (73.5, 2.9999),
+            (105.0, 30.0), (105.0, 54.0), (105.0, 54.0001), (114.3, -30.6),
+            (135.0, 48.0), (136.5, 45.0), (136.5, 3.0), (136.5, 54.0), (136.5001, 45.0),
+            (0.0, 0.0), (0.0, -0.0001), (-74.0, 40.7), (151.2, -33.9),
+        ]
+        coords = list(boundary_coords) + [
+            (rng.uniform(-180.0, 180.0), rng.uniform(-90.0, 90.0))
+            for _ in range(250)
+        ]
+
+        for lon, lat in coords:
+            wkid = self.mod._auto_projected_wkid(lon, lat)
+            in_china = (73.5 <= lon <= 136.5) and (3.0 <= lat <= 54.0)
+            if in_china:
+                self.assertGreaterEqual(wkid, 4513, f"lon={lon}, lat={lat} -> {wkid}")
+                self.assertLessEqual(wkid, 4533, f"lon={lon}, lat={lat} -> {wkid}")
+            else:
+                if lat >= 0.0:
+                    self.assertGreaterEqual(wkid, 32601, f"lon={lon}, lat={lat} -> {wkid}")
+                    self.assertLessEqual(wkid, 32660, f"lon={lon}, lat={lat} -> {wkid}")
+                else:
+                    self.assertGreaterEqual(wkid, 32701, f"lon={lon}, lat={lat} -> {wkid}")
+                    self.assertLessEqual(wkid, 32760, f"lon={lon}, lat={lat} -> {wkid}")
+
+        # Out-of-bounds / NaN / Inf raise ValueError
+        for bad_lon, bad_lat in [(-180.1, 0.0), (180.1, 0.0), (0.0, -90.1), (0.0, 90.1), (math.nan, 30.0), (110.0, math.inf)]:
+            with self.assertRaises(ValueError):
+                self.mod._auto_projected_wkid(bad_lon, bad_lat)
+
+    def test_auto_projected_sr_computes_center_without_extent_centroid(self):
+        """CE-1: _auto_projected_sr computes extent center from XMin/XMax/YMin/YMax (no .centroid attr)."""
+        rng = random.Random(SEED + 403)
+
+        class _StrictExtent:
+            __slots__ = ("XMin", "YMin", "XMax", "YMax", "spatialReference")
+
+            def __init__(self, xmin, ymin, xmax, ymax, sr):
+                self.XMin, self.YMin, self.XMax, self.YMax = xmin, ymin, xmax, ymax
+                self.spatialReference = sr
+
+            def projectAs(self, target_sr):
+                # Preserve numeric bounds with target SR (simulating 4490 -> 4326)
+                return _StrictExtent(self.XMin, self.YMin, self.XMax, self.YMax, target_sr)
+
+        fake_arcpy = _make_arcpy_stub()
+        fake_arcpy.SpatialReference = lambda wkid: types.SimpleNamespace(factoryCode=wkid)
+
+        with mock.patch.object(self.mod, "arcpy", fake_arcpy):
+            for i in range(25):
+                cx = rng.uniform(-175.0, 175.0)
+                cy = rng.uniform(-85.0, 85.0)
+                hw = rng.uniform(0.01, 1.0)
+                hh = rng.uniform(0.01, 1.0)
+                src_wkid = 4326 if i % 2 == 0 else 4490
+                ext = _StrictExtent(cx - hw, cy - hh, cx + hw, cy + hh, types.SimpleNamespace(factoryCode=src_wkid))
+                self.assertFalse(hasattr(ext, "centroid"))
+                sr = self.mod._auto_projected_sr(ext, ext.spatialReference)
+                self.assertEqual(sr.factoryCode, self.mod._auto_projected_wkid(cx, cy))
+
+
+class TestMakeDemLegendPngProperties(unittest.TestCase):
+    """Property 5: make_dem_legend_png.py float labels & width scaling."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = _load_module(
+            "prop_make_dem_legend_png",
+            SCRIPTS_DIR / "location" / "make_dem_legend_png.py",
+        )
+
+    def _run_with_fake_pil(self, legend_path: str, out_path: str, width: int, dpi: int = 300):
+        recorded: dict[str, object] = {"texts": [], "rects": [], "size": None, "saved": None}
+
+        class _FakeImage:
+            def __init__(self, size):
+                self.size = size
+                recorded["size"] = size
+
+            def save(self, path, fmt=None, dpi=None):
+                recorded["saved"] = (path, fmt, dpi)
+                Path(path).write_bytes(b"FAKEPNG")
+
+        class _FakeDraw:
+            def textlength(self, text, font=None):
+                return float(len(text) * 10)
+
+            def text(self, xy, text, fill=None, font=None):
+                recorded["texts"].append((xy, text))
+
+            def rectangle(self, box, fill=None, outline=None, width=1):
+                recorded["rects"].append((box, fill, width))
+
+        fake_pil = types.ModuleType("PIL")
+        fake_pil.Image = types.SimpleNamespace(new=lambda mode, size, color: _FakeImage(size))
+        fake_pil.ImageDraw = types.SimpleNamespace(Draw=lambda img: _FakeDraw())
+        fake_pil.ImageFont = types.SimpleNamespace(
+            truetype=lambda p, sz: ("ttf", p, sz),
+            load_default=lambda: ("default",),
+        )
+
+        fake_arcpy = _make_arcpy_stub()
+        fake_arcpy.mp = types.SimpleNamespace(
+            ArcGISProject=lambda _n: types.SimpleNamespace(
+                defaultGeodatabase=os.path.dirname(legend_path),
+                filePath=os.path.join(os.path.dirname(out_path), "p.aprx"),
+            )
+        )
+
+        out_buf = io.StringIO()
+        with mock.patch.dict(sys.modules, {"PIL": fake_pil, "arcpy": fake_arcpy}), \
+             mock.patch.object(
+                 sys,
+                 "argv",
+                 [
+                     "make_dem_legend_png.py",
+                     "--legend",
+                     legend_path,
+                     "--out",
+                     out_path,
+                     "--width",
+                     str(width),
+                     "--dpi",
+                     str(dpi),
+                 ],
+             ), contextlib.redirect_stdout(out_buf):
+            self.mod.main()
+        return recorded
+
+    def test_fuzz_float_int_breaks_and_positive_width_scaling(self):
+        rng = random.Random(SEED + 501)
+        src = (SCRIPTS_DIR / "location" / "make_dem_legend_png.py").read_text(encoding="utf-8")
+        self.assertIn("WINDIR", src)
+        self.assertNotIn("%d", src.split("labels = []", 1)[1].split("H =", 1)[0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in range(25):
+                n_breaks = rng.randint(3, 7)
+                if i % 2 == 0:
+                    # Float breaks (step < 1) — would collide under %d truncation!
+                    step = rng.choice([0.1, 0.2, 0.25, 0.5])
+                    start = round(rng.uniform(-50.0, 200.0), 1)
+                    breaks = [round(start + k * step, 6) for k in range(n_breaks)]
+                else:
+                    step = rng.choice([5, 10, 25, 100, 250])
+                    start = rng.randint(-100, 1000)
+                    breaks = [start + k * step for k in range(n_breaks)]
+
+                colors = [[rng.randint(0, 255), rng.randint(0, 255), rng.randint(0, 255)] for _ in range(n_breaks + 1)]
+                lg_path = os.path.join(tmp, f"lg_{i}.json")
+                Path(lg_path).write_text(
+                    json.dumps({"breaks_inner": breaks, "colors": colors}),
+                    encoding="utf-8",
+                )
+
+                w1 = rng.randint(150, 350)
+                w2 = w1 + rng.randint(80, 400)
+                rec1 = self._run_with_fake_pil(lg_path, os.path.join(tmp, f"out_{i}_1.png"), width=w1)
+                rec2 = self._run_with_fake_pil(lg_path, os.path.join(tmp, f"out_{i}_2.png"), width=w2)
+
+                # Positive layout scaling with width
+                self.assertEqual(rec1["size"][0], w1)
+                self.assertEqual(rec2["size"][0], w2)
+                self.assertGreater(rec2["size"][1], rec1["size"][1], f"Height did not scale: {rec1['size']} vs {rec2['size']}")
+
+                # Drawn labels preserve exact :g formatting with zero %d truncation collisions
+                drawn_labels = [txt for _xy, txt in rec1["texts"][1:]]  # skip title
+                expected_labels = (
+                    [f"≤ {breaks[0]:g}"]
+                    + [f"{breaks[k - 1]:g}–{breaks[k]:g}" for k in range(1, n_breaks)]
+                    + [f"> {breaks[-1]:g}"]
+                )
+                self.assertEqual(drawn_labels, expected_labels)
+                self.assertEqual(len(set(drawn_labels)), len(expected_labels))
+
+    def test_fuzz_non_positive_width_or_dpi_exits_cleanly(self):
+        """#23 P1: Non-positive --width or --dpi fails cleanly with exit 2 (never ZeroDivisionError)."""
+        rng = random.Random(SEED + 502)
+        bad_vals = [0, -1, -10, -250] + [-rng.randint(1, 5000) for _ in range(10)]
+        for v in bad_vals:
+            for flag, other in (("--width", ["--dpi", "300"]), ("--dpi", ["--width", "250"])):
+                err_buf = io.StringIO()
+                with mock.patch.object(
+                    sys, "argv", ["make_dem_legend_png.py", flag, str(v)] + other
+                ), contextlib.redirect_stderr(err_buf):
+                    with self.assertRaises(SystemExit) as cm:
+                        self.mod.main()
+                self.assertEqual(cm.exception.code, 2)
+                self.assertNotIn("ZeroDivisionError", err_buf.getvalue())
+                self.assertNotIn("Traceback", err_buf.getvalue())
+
+
+class TestNoHardcodedLocalInvariants(unittest.TestCase):
+    """Property 6: No-hardcoded-local invariants across location/, vertex_export/, poster_theme/."""
+
+    def _capture_argparse_defaults(self, script_path: Path, extra_argv: list[str]):
+        """Run a script's main() up to argparse.parse_args() by stopping right at ArcGISProject."""
+        class _StopAfterParse(Exception):
+            pass
+
+        captured_args = {}
+        orig_parse = __import__("argparse").ArgumentParser.parse_args
+
+        def _spy_parse(parser_self, args=None, namespace=None):
+            ns = orig_parse(parser_self, args, namespace)
+            captured_args["ns"] = ns
+            return ns
+
+        fake_arcpy = _make_arcpy_stub()
+        fake_arcpy.mp = types.SimpleNamespace(
+            ArcGISProject=mock.Mock(side_effect=_StopAfterParse)
+        )
+        mod = _load_module(f"prop_{script_path.stem}", script_path, {"arcpy": fake_arcpy})
+        with mock.patch.dict(sys.modules, {"arcpy": fake_arcpy}), \
+             mock.patch("argparse.ArgumentParser.parse_args", _spy_parse), \
+             mock.patch.object(sys, "argv", [script_path.name] + extra_argv):
+            with self.assertRaises(_StopAfterParse):
+                mod.main()
+        return captured_args["ns"]
+
+    def test_build_map1_and_map2_no_dtmp_default(self):
+        ns1 = self._capture_argparse_defaults(
+            SCRIPTS_DIR / "location" / "build_map1.py",
+            ["--town", "测试镇"],
+        )
+        ns2 = self._capture_argparse_defaults(
+            SCRIPTS_DIR / "location" / "build_map2.py",
+            ["--town", "测试镇", "--village", "测试村"],
+        )
+        self.assertIsNone(ns1.lyrx_dir)
+        self.assertIsNone(ns2.lyrx_dir)
+        for name in ("build_map1.py", "build_map2.py"):
+            src = (SCRIPTS_DIR / "location" / name).read_text(encoding="utf-8")
+            self.assertNotIn('default="D:/tmp"', src)
+            self.assertNotIn("default='D:/tmp'", src)
+
+    def test_build_layout_no_dem30m_default_title(self):
+        ns = self._capture_argparse_defaults(
+            SCRIPTS_DIR / "location" / "build_layout.py",
+            ["--town", "测试镇", "--village", "测试村"],
+        )
+        self.assertNotIn("DEM 30m", ns.title_village)
+        self.assertEqual(ns.title_village.format(town="测试镇", village="测试村"), "测试村地形图")
+
+    def test_find_dem_no_hubei_tile_codes(self):
+        mod = _load_module(
+            "prop_find_dem",
+            SCRIPTS_DIR / "location" / "find_dem.py",
+            {"arcpy": _make_arcpy_stub()},
+        )
+        kws = {k.lower() for k in mod.KW_DEFAULT}
+        self.assertNotIn("n31", kws)
+        self.assertNotIn("n30", kws)
+
+    def test_stage1_config_no_thumb_allows_omitting_xzq_cjdcq(self):
+        script = str(SCRIPTS_DIR / "vertex_export" / "stage1_config.py")
+
+        class _ReachedArcPy(Exception):
+            pass
+
+        fake_arcpy = _make_arcpy_stub()
+        fake_arcpy.mp = types.SimpleNamespace(ArcGISProject=mock.Mock(side_effect=_ReachedArcPy))
+
+        # With --no-thumb: omitting --xzq and --cjdcq MUST pass CLI validation
+        with mock.patch.dict(sys.modules, {"arcpy": fake_arcpy, "arcpy.cim": fake_arcpy.cim}), \
+             mock.patch.object(sys, "argv", ["stage1_config.py", "--layer", "地块", "--out", "out_dir", "--no-thumb"]):
+            with self.assertRaises(_ReachedArcPy):
+                runpy.run_path(script, run_name="__main__")
+
+        # Without --no-thumb and missing --xzq / --cjdcq: MUST fail cleanly with exit 2
+        for missing_combo in (
+            ["--layer", "地块", "--out", "out_dir"],
+            ["--layer", "地块", "--out", "out_dir", "--xzq", "XZQ"],
+            ["--layer", "地块", "--out", "out_dir", "--cjdcq", "CJDCQ"],
+        ):
+            err_buf = io.StringIO()
+            with mock.patch.dict(sys.modules, {"arcpy": fake_arcpy, "arcpy.cim": fake_arcpy.cim}), \
+                 mock.patch.object(sys, "argv", ["stage1_config.py"] + missing_combo), \
+                 contextlib.redirect_stderr(err_buf):
+                with self.assertRaises(SystemExit) as cm:
+                    runpy.run_path(script, run_name="__main__")
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("--no-thumb", err_buf.getvalue())
+
+    def test_stage2_export_dynamic_zero_padding_width(self):
+        rng = random.Random(SEED + 601)
+        script = str(SCRIPTS_DIR / "vertex_export" / "stage2_export.py")
+
+        # First verify missing --confirm-passed exits non-zero cleanly
+        with mock.patch.object(sys, "argv", ["stage2_export.py", "--layer", "L", "--out", "out"]):
+            with self.assertRaises(SystemExit) as cm:
+                runpy.run_path(script, run_name="__main__")
+        self.assertNotEqual(cm.exception.code, 0)
+
+        # Fuzz N across [1..10000] including powers of 10 boundaries
+        test_counts = [1, 9, 10, 99, 100, 999, 1000, 9999, 10000] + [
+            rng.randint(1, 10000) for _ in range(10)
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for n_rows in test_counts:
+                exported_paths: list[str] = []
+
+                class _FakeExtent:
+                    XMin, YMin, XMax, YMax = 0.0, 0.0, 10.0, 10.0
+                    width, height = 10.0, 10.0
+
+                fake_geom = types.SimpleNamespace(extent=_FakeExtent())
+                rows = [(idx, fake_geom) for idx in range(1, n_rows + 1)]
+
+                fake_lyr = types.SimpleNamespace(name="地块")
+                fake_map = types.SimpleNamespace(listLayers=lambda _w="*": [fake_lyr])
+                fake_mf = types.SimpleNamespace(
+                    name="地图框",
+                    map=fake_map,
+                    camera=types.SimpleNamespace(setExtent=lambda _e: None),
+                )
+                fake_lyt = types.SimpleNamespace(
+                    name="重点地块图则",
+                    listElements=lambda kind: [fake_mf] if kind == "MAPFRAME_ELEMENT" else [],
+                    exportToPNG=lambda path, resolution=300: exported_paths.append(path),
+                )
+
+                class _CursorCtx:
+                    def __enter__(self):
+                        return iter(rows)
+
+                    def __exit__(self, *a):
+                        return False
+
+                fake_arcpy = _make_arcpy_stub()
+                fake_arcpy.mp = types.SimpleNamespace(
+                    ArcGISProject=lambda _n: types.SimpleNamespace(
+                        defaultGeodatabase=tmp,
+                        listLayouts=lambda: [fake_lyt],
+                    )
+                )
+                fake_arcpy.ListFields = lambda _l: []
+                fake_arcpy.Describe = lambda _l: types.SimpleNamespace(OIDFieldName="OBJECTID")
+                fake_arcpy.AddFieldDelimiters = lambda _l, f: f
+                fake_arcpy.Extent = lambda *a: a
+                fake_arcpy.Exists = lambda _p: False
+                fake_arcpy.da = types.SimpleNamespace(SearchCursor=lambda _l, _f: _CursorCtx())
+                fake_arcpy.management = types.SimpleNamespace(
+                    SelectLayerByAttribute=lambda *a: None,
+                    Delete=lambda *a: None,
+                )
+
+                out_buf = io.StringIO()
+                # Slice only the final row so even N=10000 finishes in ~1ms
+                argv = [
+                    "stage2_export.py",
+                    "--layer", "地块",
+                    "--out", tmp,
+                    "--no-thumb",
+                    "--no-select",
+                    "--confirm-passed",
+                    "--row-start", str(n_rows),
+                    "--row-end", str(n_rows),
+                ]
+                with mock.patch.dict(sys.modules, {"arcpy": fake_arcpy}), \
+                     mock.patch.object(sys, "argv", argv), \
+                     contextlib.redirect_stdout(out_buf):
+                    runpy.run_path(script, run_name="__main__")
+
+                self.assertEqual(len(exported_paths), 1)
+                fname = os.path.basename(exported_paths[0])
+                m = re.match(r"^图斑_(\d+)_OID\d+\.png$", fname)
+                self.assertIsNotNone(m, f"Unexpected filename format: {fname}")
+                digits = m.group(1)
+                self.assertGreaterEqual(len(digits), len(str(n_rows)))
+                self.assertEqual(len(digits), max(2, len(str(n_rows))))
+                self.assertEqual(int(digits), n_rows)
+
+    def test_all_18_poster_themes_parse_with_valid_hex_colors(self):
+        apply_theme = _load_module(
+            "prop_apply_theme",
+            SCRIPTS_DIR / "poster_theme" / "apply_theme.py",
+        )
+        theme_files = sorted(THEMES_DIR.glob("*.json"))
+        self.assertEqual(len(theme_files), 18, f"Expected 18 themes, found {len(theme_files)}")
+
+        required_color_keys = (
+            "bg",
+            "text",
+            "gradient_color",
+            "water",
+            "parks",
+            "road_motorway",
+            "road_primary",
+            "road_secondary",
+            "road_tertiary",
+            "road_residential",
+            "road_default",
+        )
+        for tf in theme_files:
+            theme = apply_theme.load_theme(tf.stem, str(THEMES_DIR))
+            self.assertIsInstance(theme, dict)
+            for key in required_color_keys:
+                self.assertIn(key, theme, f"{tf.name} missing key {key}")
+                val = theme[key]
+                self.assertRegex(val, HEX6_RE, f"{tf.name}[{key}] invalid hex: {val!r}")
+                rgb = apply_theme.hex_to_rgb(val)
+                self.assertEqual(len(rgb), 3)
+                self.assertTrue(all(0 <= c <= 255 for c in rgb))
+
+        # Fuzz hex_to_rgb round-trip + invalid strings
+        rng = random.Random(SEED + 602)
+        for _ in range(50):
+            r, g, b = rng.randint(0, 255), rng.randint(0, 255), rng.randint(0, 255)
+            self.assertEqual(apply_theme.hex_to_rgb(f"#{r:02x}{g:02x}{b:02x}"), [r, g, b])
+            self.assertEqual(apply_theme.hex_to_rgb(f"{r:02X}{g:02X}{b:02X}"), [r, g, b])
+        for bad in ("", "#12", "#12345", "#GGGGGG", "not-a-color"):
+            with self.assertRaises(ValueError):
+                apply_theme.hex_to_rgb(bad)
+
+
+class TestCheckRuntimeProperties(unittest.TestCase):
+    """Property 7: check_runtime.py clean failure on missing config / missing TOML sections."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = _load_module(
+            "prop_check_runtime",
+            SCRIPTS_DIR / "core" / "check_runtime.py",
+        )
+
+    def _run_check_runtime(self, argv: list[str], env_overrides: dict[str, str]):
+        err_buf = io.StringIO()
+        out_buf = io.StringIO()
+        base_env = {
+            "ARCGIS_MCP_CONFIG": "",
+            "ARCGIS_PRO_CARTOGRAPHY_CONFIG": "",
+        }
+        base_env.update(env_overrides)
+        with mock.patch.dict(os.environ, base_env, clear=False), \
+             mock.patch.object(sys, "argv", ["check_runtime.py"] + argv), \
+             contextlib.redirect_stdout(out_buf), \
+             contextlib.redirect_stderr(err_buf):
+            try:
+                asyncio.run(self.mod.main())
+                return 0, out_buf.getvalue(), err_buf.getvalue()
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+                return code, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_missing_config_and_missing_toml_sections_fail_cleanly(self):
+        rng = random.Random(SEED + 701)
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = os.path.join(tmp, "report.json")
+            missing_local = os.path.join(tmp, "no_local_config.json")
+
+            # 1. No --config, no env, no local config
+            rc, _, stderr = self._run_check_runtime(
+                ["--report", report_path],
+                {"ARCGIS_PRO_CARTOGRAPHY_CONFIG": missing_local},
+            )
+            self.assertEqual(rc, 2)
+            self.assertNotIn("KeyError", stderr)
+            self.assertNotIn("Traceback", stderr)
+            self.assertTrue(len(stderr.strip()) > 0)
+
+            # 2. Explicit non-existent --config paths (fuzzed)
+            for _ in range(5):
+                bad_cfg = os.path.join(tmp, _rand_unicode_relpath(rng), "missing.toml")
+                rc, _, stderr = self._run_check_runtime(
+                    ["--config", bad_cfg, "--report", report_path],
+                    {"ARCGIS_PRO_CARTOGRAPHY_CONFIG": missing_local},
+                )
+                self.assertEqual(rc, 2)
+                self.assertNotIn("KeyError", stderr)
+                self.assertNotIn("Traceback", stderr)
+
+            # 3. Missing / malformed TOML sections (fuzzed)
+            bad_tomls = [
+                "",
+                "[other_section]\nfoo = 'bar'\n",
+                "[mcp_servers]\nother = { command = 'py' }\n",
+                "mcp_servers = 'not_a_table'\n",
+                "[mcp_servers.arcgis-pro-bridge]\nargs = ['x']\n",  # missing command
+                "[mcp_servers.arcgis-pro-bridge]\ncommand = ''\n",   # empty command
+                "[[broken toml syntax ==",
+            ]
+            for idx, content in enumerate(bad_tomls):
+                tpath = Path(tmp) / f"bad_{idx}.toml"
+                tpath.write_text(content, encoding="utf-8")
+                rc, _, stderr = self._run_check_runtime(
+                    ["--config", str(tpath), "--report", report_path],
+                    {"ARCGIS_PRO_CARTOGRAPHY_CONFIG": missing_local},
+                )
+                self.assertEqual(rc, 2, f"Expected clean exit 2 for bad_{idx}.toml")
+                self.assertNotIn("KeyError", stderr)
+                self.assertNotIn("Traceback", stderr)
+                self.assertTrue(len(stderr.strip()) > 0)
+
+            # 4. CE-14: Non-UTF-8 / GBK / random invalid byte sequences fail cleanly (no UnicodeDecodeError)
+            bad_bytes_list = [
+                "# 中文GBK注释\n[mcp_servers.arcgis-pro-bridge]\ncommand='py'\n".encode("gbk"),
+                b"\xff\xfe\x00\x80\x81\x82",
+                b"\x80\x81[mcp_servers]\n",
+            ] + [
+                bytes([rng.randint(0x80, 0xFF) for _ in range(rng.randint(8, 32))])
+                for _ in range(10)
+            ]
+            for idx, raw_bytes in enumerate(bad_bytes_list):
+                bpath = Path(tmp) / f"nonutf8_{idx}.toml"
+                bpath.write_bytes(raw_bytes)
+                rc, _, stderr = self._run_check_runtime(
+                    ["--config", str(bpath), "--report", report_path],
+                    {"ARCGIS_PRO_CARTOGRAPHY_CONFIG": missing_local},
+                )
+                self.assertEqual(rc, 2, f"Expected clean exit 2 for nonutf8_{idx}.toml")
+                self.assertNotIn("UnicodeDecodeError", stderr)
+                self.assertNotIn("Traceback", stderr)
+
+
+class TestRound2CounterexampleProperties(unittest.TestCase):
+    """Round-2 regressions: CE-13 (build_layout), CE-23/24/#23-P1 (apply_theme),
+    #23-Sec2 (load_wayback_history), #23-P2 (apply_stylx_to_dltb)."""
+
+    def test_ce13_build_layout_uses_legend_sr_wkid_and_guards_zero_extent(self):
+        """CE-13: build_layout uses legend['sr_wkid'] for village extent & never ZeroDivisionErrors on zero-width extent."""
+        mod = _load_module("prop_build_layout_ce13", SCRIPTS_DIR / "location" / "build_layout.py")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            legend_path = Path(tmp) / "QWT3_DEM.legend.json"
+            # Village extent is degenerate zero-width point in EPSG:4526 while data SR is 4490
+            legend_path.write_text(
+                json.dumps({"window": [500000.0, 3400000.0, 500000.0, 3400000.0], "sr_wkid": 4526}),
+                encoding="utf-8",
+            )
+            recorded_poly_srs: list[int] = []
+
+            class _FakeExt:
+                def __init__(self, xmin, ymin, xmax, ymax):
+                    self.XMin, self.YMin, self.XMax, self.YMax = xmin, ymin, xmax, ymax
+
+            class _FakePoly:
+                def __init__(self, pts, sr):
+                    recorded_poly_srs.append(getattr(sr, "factoryCode", None))
+                    xs = [p.X for p in pts]
+                    ys = [p.Y for p in pts]
+                    self.extent = _FakeExt(min(xs), min(ys), max(xs), max(ys))
+
+                def projectAs(self, _target_sr):
+                    return self
+
+            class _FakeCam:
+                def __init__(self):
+                    self.scale = 10000.0
+
+                def setExtent(self, _e):
+                    pass
+
+            def _make_frame(name):
+                return types.SimpleNamespace(
+                    name=name,
+                    map=None,
+                    camera=_FakeCam(),
+                    elementWidth=200.0,
+                    elementHeight=200.0,
+                )
+
+            proj_sr = types.SimpleNamespace(type="Projected", factoryCode=4526, metersPerUnit=1.0)
+            data_sr = types.SimpleNamespace(type="Geographic", factoryCode=4490, metersPerUnit=0.0)
+            town_lyr = types.SimpleNamespace(name="行政区乡", isFeatureLayer=True, dataSource="town.fc")
+            maps = [
+                types.SimpleNamespace(name="区位图1", spatialReference=proj_sr, listLayers=lambda: [town_lyr]),
+                types.SimpleNamespace(name="区位图2", spatialReference=proj_sr, listLayers=lambda: []),
+                types.SimpleNamespace(name="区位图3", spatialReference=proj_sr, listLayers=lambda: []),
+            ]
+            frames = [_make_frame("地图框"), _make_frame("地图框 1"), _make_frame("地图框 2")]
+            texts = [
+                types.SimpleNamespace(name="标题_县", text=""),
+                types.SimpleNamespace(name="标题_镇", text=""),
+                types.SimpleNamespace(name="标题_村", text=""),
+            ]
+            lyt = types.SimpleNamespace(
+                name="区位图",
+                pageUnits="MILLIMETER",
+                listElements=lambda kind: (
+                    frames if kind == "MAPFRAME_ELEMENT"
+                    else texts if kind == "TEXT_ELEMENT"
+                    else []
+                ),
+            )
+
+            class _Cursor:
+                def __init__(self, rows):
+                    self._rows = rows
+
+                def __enter__(self):
+                    return iter(self._rows)
+
+                def __exit__(self, *a):
+                    return False
+
+            fake_arcpy = _make_arcpy_stub()
+            fake_arcpy.mp = types.SimpleNamespace(
+                ArcGISProject=lambda _n: types.SimpleNamespace(
+                    defaultGeodatabase=tmp,
+                    filePath=os.path.join(tmp, "p.aprx"),
+                    listLayouts=lambda _name=None: [lyt],
+                    listMaps=lambda: maps,
+                )
+            )
+            fake_arcpy.Describe = lambda _p: types.SimpleNamespace(spatialReference=data_sr)
+            fake_arcpy.Exists = lambda _p: False
+            fake_arcpy.SpatialReference = lambda wkid: types.SimpleNamespace(
+                factoryCode=wkid,
+                type="Geographic" if wkid == 4490 else "Projected",
+                metersPerUnit=0.0 if wkid == 4490 else 1.0,
+            )
+            fake_arcpy.Point = lambda x, y: types.SimpleNamespace(X=x, Y=y)
+            fake_arcpy.Array = lambda pts: list(pts)
+            fake_arcpy.Polygon = _FakePoly
+            fake_arcpy.Extent = _FakeExt
+            fake_arcpy.da = types.SimpleNamespace(
+                SearchCursor=lambda _fc, _flds, where_clause=None: _Cursor(
+                    [(types.SimpleNamespace(extent=_FakeExt(114.0, 30.0, 114.5, 30.5)),)]
+                )
+            )
+
+            out_buf = io.StringIO()
+            argv = [
+                "build_layout.py",
+                "--town", "测试镇",
+                "--village", "测试村",
+                "--legend", str(legend_path),
+                "--no-export",
+            ]
+            with mock.patch.dict(sys.modules, {"arcpy": fake_arcpy}), \
+                 mock.patch.object(sys, "argv", argv), \
+                 contextlib.redirect_stdout(out_buf):
+                with self.assertRaises(SystemExit) as cm:
+                    mod.main()
+            self.assertEqual(cm.exception.code, 0)
+
+            # County & town used data_sr (4490), village MUST use legend['sr_wkid'] (4526)!
+            self.assertEqual(recorded_poly_srs, [4490, 4490, 4526])
+            self.assertIn("expect=0", out_buf.getvalue())
+
+    def test_ce23_ce24_apply_theme_traversal_strict_hex_nulls_and_renderer(self):
+        """CE-23 + CE-24 + #23 P1: drive-relative traversal, strict hex, null widths, non-SimpleRenderer."""
+        rng = random.Random(SEED + 801)
+        mod = _load_module("prop_apply_theme_r2", SCRIPTS_DIR / "poster_theme" / "apply_theme.py")
+
+        # 1. Fuzz Windows drive-relative & path-traversal theme names -> ALWAYS ValueError
+        bad_names = [
+            "D:evil", "C:foo", "Z:noir", "c:autumn", "../noir", "..\\noir",
+            "a/b", "a\\b", "..", ".", "", "noir/../autumn", "sub:dir",
+        ] + [f"{rng.choice('CDEFGH')}:{_rand_token(rng, 4, 10)}" for _ in range(10)]
+        for bad in bad_names:
+            with self.assertRaises(ValueError, msg=f"Traversal/drive path not rejected: {bad!r}"):
+                mod.load_theme(bad, str(THEMES_DIR))
+
+        # 2. Strict hex regex: reject signed/weird strings like "-1-2-3", "+00ff00", "#12345"
+        bad_hexes = [
+            "-1-2-3", "+00ff00", "-00ff00", "#-1-2-3", "#12345", "#1234567",
+            "#12", "0x112233", "#GGGGGG", "", "   ", 123456, None,
+        ]
+        for h in bad_hexes:
+            with self.assertRaises(ValueError, msg=f"Invalid hex accepted: {h!r}"):
+                mod.hex_to_rgb(h)
+
+        # Fuzz 50 valid 3-hex & 6-hex strings -> [r, g, b] in [0, 255]
+        for i in range(50):
+            if i % 2 == 0:
+                raw = "".join(rng.choice("0123456789abcdefABCDEF") for _ in range(3))
+            else:
+                raw = "".join(rng.choice("0123456789abcdefABCDEF") for _ in range(6))
+            token = ("#" if rng.random() < 0.5 else "") + raw
+            rgb = mod.hex_to_rgb(token)
+            self.assertEqual(len(rgb), 3)
+            self.assertTrue(all(0 <= c <= 255 for c in rgb))
+
+        # 3. Null width / stroke_width / keep_stroke + non-SimpleRenderer layers in apply_theme_main
+        def _mk_cim_obj(cls_name, _ver="V3"):
+            cls = type(cls_name, (), {})
+            return cls()
+
+        fake_arcpy = _make_arcpy_stub()
+        fake_arcpy.cim = types.SimpleNamespace(CreateCIMObjectFromClassName=_mk_cim_obj)
+
+        class _FakeLayer:
+            def __init__(self, name, shape_type, renderer):
+                self.name = name
+                self.shape_type = shape_type
+                self._cim = types.SimpleNamespace(renderer=renderer)
+
+            def getDefinition(self, _v):
+                return self._cim
+
+            def setDefinition(self, cim):
+                self._cim = cim
+
+        # Non-SimpleRenderers (UniqueValueRenderer with no defaultSymbol/groups, ClassBreaks with empty breaks)
+        uv_renderer = type("CIMUniqueValueRenderer", (), {"defaultSymbol": None, "groups": []})()
+        cb_renderer = type("CIMClassBreaksRenderer", (), {"defaultSymbol": None, "breaks": []})()
+        poly_lyr = _FakeLayer("公园", "Polygon", uv_renderer)
+        line_lyr = _FakeLayer("道路", "Polyline", cb_renderer)
+
+        fake_map = types.SimpleNamespace(
+            name="Map1",
+            listLayers=lambda: [poly_lyr, line_lyr],
+            getDefinition=lambda _v: types.SimpleNamespace(backgroundColor=None),
+            setDefinition=lambda _c: None,
+        )
+        fake_aprx = types.SimpleNamespace(
+            isReadOnly=False,
+            filePath="copy.aprx",
+            listMaps=lambda: [fake_map],
+            save=lambda: None,
+        )
+        fake_arcpy.Describe = lambda lyr: types.SimpleNamespace(shapeType=lyr.shape_type)
+
+        cfg_str = json.dumps({
+            "theme": "noir",
+            "background": True,
+            "layers": [
+                {"name": "公园", "role": "parks", "stroke_width": None, "keep_stroke": None},
+                {"name": "道路", "role": "road", "width": None},
+            ],
+        })
+        out_buf = io.StringIO()
+        with mock.patch.object(mod, "arcpy", fake_arcpy), contextlib.redirect_stdout(out_buf):
+            summary = mod.apply_theme_main(cfg_str, str(THEMES_DIR), fake_aprx)
+
+        self.assertEqual(len(summary["layers"]), 2)
+        self.assertEqual(summary["layers"][0]["stroke_width"], 0.0)
+        self.assertIs(summary["layers"][0]["keep_stroke"], False)
+        self.assertEqual(summary["layers"][1]["width"], 1.0)
+        self.assertEqual(type(poly_lyr._cim.renderer).__name__, "CIMSimpleRenderer")
+        self.assertEqual(type(line_lyr._cim.renderer).__name__, "CIMSimpleRenderer")
+
+    def test_load_wayback_history_latest_and_nearest_selection(self):
+        """#23 Sec 2: --latest / --nearest date selection, tie-breaking, and invalid date rejection."""
+        rng = random.Random(SEED + 802)
+        mod = _load_module("prop_load_wayback", SCRIPTS_DIR / "basemap" / "load_wayback_history.py")
+
+        # Descending release dates (matching Wayback Capabilities order)
+        releases = [
+            {"date": "2024-11-20", "identifier": "WB_2024_R12", "title": "Wayback 2024-11-20"},
+            {"date": "2024-11-10", "identifier": "WB_2024_R11", "title": "Wayback 2024-11-10"},
+            {"date": "2023-06-15", "identifier": "WB_2023_R06", "title": "Wayback 2023-06-15"},
+            {"date": "2020-01-01", "identifier": "WB_2020_R01", "title": "Wayback 2020-01-01"},
+        ]
+
+        # --latest always selects releases[0]
+        self.assertEqual(mod.find_release(releases, latest=True)["identifier"], "WB_2024_R12")
+        self.assertIsNone(mod.find_release([], latest=True))
+
+        # Exact equidistant tie (2024-11-15 is 5 days from 11-20 and 5 days from 11-10) -> prefers newer
+        tied = mod.find_release(releases, nearest="2024-11-15")
+        self.assertEqual(tied["date"], "2024-11-20")
+
+        # Fuzz 40 random target dates across 2019..2026 -> ALWAYS minimizes day distance
+        from datetime import date as _date, timedelta as _td
+        start_d = _date(2019, 1, 1)
+        rel_dates = [_date.fromisoformat(r["date"]) for r in releases]
+        for _ in range(40):
+            target_d = start_d + _td(days=rng.randint(0, 2600))
+            got = mod.find_release(releases, nearest=target_d.isoformat())
+            got_dist = abs((_date.fromisoformat(got["date"]) - target_d).days)
+            min_dist = min(abs((rd - target_d).days) for rd in rel_dates)
+            self.assertEqual(got_dist, min_dist)
+
+        # Invalid date format raises ValueError in find_release & exit 2 in main()
+        for bad_date in ("2024/11/15", "2024-13-01", "not-a-date", "20241115"):
+            with self.assertRaises(ValueError):
+                mod.find_release(releases, nearest=bad_date)
+            err_buf = io.StringIO()
+            with mock.patch.object(sys, "argv", ["load_wayback_history.py", "--nearest", bad_date]), \
+                 contextlib.redirect_stderr(err_buf):
+                with self.assertRaises(SystemExit) as cm:
+                    mod.main()
+            self.assertEqual(cm.exception.code, 2)
+
+        # Mutually exclusive selectors fail cleanly with exit 2
+        for bad_argv in (
+            ["load_wayback_history.py"],
+            ["load_wayback_history.py", "--latest", "--nearest", "2024-11-15"],
+            ["load_wayback_history.py", "--latest", "--date", "2024-11-20"],
+        ):
+            err_buf = io.StringIO()
+            with mock.patch.object(sys, "argv", bad_argv), contextlib.redirect_stderr(err_buf):
+                with self.assertRaises(SystemExit) as cm:
+                    mod.main()
+            self.assertEqual(cm.exception.code, 2)
+
+    def test_apply_stylx_split_top_level_json_with_braces_and_escapes(self):
+        """#23 P2: split_top_level_json handles '{'/'}' and escaped quotes/backslashes inside JSON strings."""
+        rng = random.Random(SEED + 803)
+        mod = _load_module("prop_apply_stylx", SCRIPTS_DIR / "symbology" / "apply_stylx_to_dltb.py")
+
+        tricky_strings = [
+            'a { b } c',
+            'nested {{{}}} braces',
+            'escaped "quote" and \\" {still in string}',
+            'trailing backslash \\',
+            '中文 {花括号} "引号" \\\\ 反斜杠',
+            '}{',
+        ]
+        for _ in range(30):
+            k = rng.randint(1, 5)
+            objs = []
+            for j in range(k):
+                objs.append({
+                    "type": "CIMPolygonSymbol",
+                    "idx": j,
+                    "label": rng.choice(tricky_strings),
+                    "nested": {"note": rng.choice(tricky_strings), "vals": [rng.randint(0, 255), rng.choice(tricky_strings)]},
+                })
+            # Concatenate with optional whitespace/nulls like .stylx CONTENT
+            blob = "".join(json.dumps(o, ensure_ascii=False) + rng.choice(["", " ", "\n"]) for o in objs)
+            parts = mod.split_top_level_json(blob)
+            self.assertEqual(len(parts), k, f"Wrong object count for blob={blob!r}")
+            parsed = [json.loads(p) for p in parts]
+            self.assertEqual(parsed, objs)
+
+
+if __name__ == "__main__":
+    unittest.main()
