@@ -1,0 +1,40 @@
+{
+  "width": 1200,
+  "fps": 30,
+  "duration": 5.4,
+  "colors": 256,
+  "dither": "none",
+  "clip_to_base_alpha": true,
+  "max_size_mb": 2.0,
+  "reveals": [
+    {
+      "id": "flow-rail",
+      "axis": "x",
+      "start": 0.25,
+      "end": 1.85,
+      "exit": {"start": 4.55, "end": 5.3}
+    }
+  ],
+  "layers": [
+    {
+      "id": "stage-1",
+      "enter": {"start": 0.15, "end": 0.75, "from": [0, 14]},
+      "exit": {"start": 4.55, "end": 5.3, "to": [0, 8]}
+    },
+    {
+      "id": "stage-2",
+      "enter": {"start": 0.55, "end": 1.15, "from": [0, 14]},
+      "exit": {"start": 4.55, "end": 5.3, "to": [0, 8]}
+    },
+    {
+      "id": "stage-3",
+      "enter": {"start": 0.95, "end": 1.55, "from": [0, 14]},
+      "exit": {"start": 4.55, "end": 5.3, "to": [0, 8]}
+    },
+    {
+      "id": "stage-4",
+      "enter": {"start": 1.35, "end": 1.95, "from": [0, 14]},
+      "exit": {"start": 4.55, "end": 5.3, "to": [0, 8]}
+    }
+  ]
+}
