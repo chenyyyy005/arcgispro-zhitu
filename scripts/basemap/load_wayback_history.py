@@ -9,21 +9,21 @@ load_wayback_history.py - 生成 Esri World Imagery Wayback 历史影像 lyrx
   因为 WMTS 方式在 Pro 中加载后空白,XYZ 方式实测可靠。
   XYZ URL 从 WMTS ResourceURL 模板转换而来。
 
-用法:
+用法(Windows 用 py -3，macOS/Linux 用 python3):
     # 先列出可用日期
-    python list_wayback_dates.py --latest
+    py -3 list_wayback_dates.py --latest
 
     # 生成指定日期的 lyrx(推荐 XYZ 方式)
-    python load_wayback_history.py --date 2024-11-18 --output D:/tmp/wayback.lyrx
+    py -3 load_wayback_history.py --date 2024-11-18 --output <工作目录>/wayback.lyrx
 
     # 生成 WMTS 方式(备选,可能在 Pro 中空白)
-    python load_wayback_history.py --date 2024-11-18 --output D:/tmp/wayback.lyrx --wmts
+    py -3 load_wayback_history.py --date 2024-11-18 --output <工作目录>/wayback.lyrx --wmts
 
     # 生成并加载到显式工程副本底层(禁用 CURRENT)
-    python load_wayback_history.py --date 2024-11-18 -o D:/tmp/wayback.lyrx --load-to-map --project D:/work/copy.aprx
+    "<arcgispro-py3>/python.exe" load_wayback_history.py --date 2024-11-18 -o <工作目录>/wayback.lyrx --load-to-map --project <工作目录>/copy.aprx
 
     # 不联网,直接用 identifier(WB_2024_R12)生成
-    python load_wayback_history.py --identifier WB_2024_R12 --output D:/tmp/wayback.lyrx
+    py -3 load_wayback_history.py --identifier WB_2024_R12 --output <工作目录>/wayback.lyrx
 """
 import argparse
 import json

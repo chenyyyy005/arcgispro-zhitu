@@ -10,7 +10,7 @@ make_dem_legend_png.py —— location-map skill：DEM 高程图例 PNG 生成�
 图片元素按文件路径自动引用，PNG 原路径覆盖即整版更新，模板占位永不动。
 
 用法：
-  python scripts/location/make_dem_legend_png.py --out D:/tmp/dem_legend.png
+  "<arcgispro-py3>/python.exe" scripts/location/make_dem_legend_png.py --out <工作目录>/dem_legend.png
 
 设计（250x330px，300dpi ≈ 21.2x28mm 放置尺寸）：
   - 白底，顶部标题「高程 (m)」，其下按上开下闭分档色块行（大值在上）：

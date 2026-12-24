@@ -10,7 +10,7 @@ from pathlib import Path
 
 
 def _resolve_mcp_config(explicit: Path | None) -> Path | None:
-    """按 --config > 环境变量 ARCGIS_MCP_CONFIG > load_local_config 顺序定位 MCP TOML。"""
+    """按 --config > 环境变量 ARCGIS_MCP_CONFIG > load_local_config 顺序定位 MCP 配置文件（JSON/TOML）。"""
     if explicit is not None:
         return explicit.expanduser()
     env_val = os.environ.get("ARCGIS_MCP_CONFIG", "").strip()
@@ -31,13 +31,58 @@ def _resolve_mcp_config(explicit: Path | None) -> Path | None:
     return None
 
 
+def _load_bridge_server_config(cfg_path: Path) -> dict[str, object]:
+    """解析 JSON（mcpServers / mcp_servers）或 TOML（mcp_servers / mcpServers）中的 arcgis-pro-bridge 段。"""
+    try:
+        raw_text = cfg_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"MCP 配置文件读取失败（{cfg_path}）：{exc}") from exc
+
+    suffix = cfg_path.suffix.lower()
+    parsed: object = None
+    if suffix == ".json":
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"MCP JSON 配置文件解析失败（{cfg_path}）：{exc}") from exc
+    elif suffix == ".toml":
+        try:
+            parsed = tomllib.loads(raw_text)
+        except tomllib.TOMLDecodeError as exc:
+            raise ValueError(f"MCP TOML 配置文件解析失败（{cfg_path}）：{exc}") from exc
+    else:
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError:
+            try:
+                parsed = tomllib.loads(raw_text)
+            except tomllib.TOMLDecodeError as exc:
+                raise ValueError(f"MCP 配置文件既非有效 JSON 也非有效 TOML（{cfg_path}）：{exc}") from exc
+
+    if not isinstance(parsed, dict):
+        raise ValueError(f"MCP 配置文件根节点必须是对象（{cfg_path}）")
+
+    servers = parsed.get("mcp_servers")
+    if not isinstance(servers, dict):
+        servers = parsed.get("mcpServers")
+    if not isinstance(servers, dict) or not isinstance(servers.get("arcgis-pro-bridge"), dict):
+        raise ValueError(
+            f"MCP 配置文件缺少 mcp_servers.arcgis-pro-bridge 或 mcpServers.arcgis-pro-bridge 配置段：{cfg_path}"
+        )
+
+    config = servers["arcgis-pro-bridge"]
+    if not isinstance(config.get("command"), str) or not config["command"].strip():
+        raise ValueError(f"arcgis-pro-bridge 配置缺少必需的非空字符串字段 command：{cfg_path}")
+    return config
+
+
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--config",
         type=Path,
         default=None,
-        help="包含 [mcp_servers.arcgis-pro-bridge] 的 TOML 配置路径（默认依次读 --config、ARCGIS_MCP_CONFIG、本机配置）",
+        help="包含 arcgis-pro-bridge 的 JSON（mcpServers）或 TOML（mcp_servers）配置路径",
     )
     parser.add_argument("--project", type=Path, help="可选：已保存的 aprx 绝对路径")
     parser.add_argument("--report", type=Path, required=True, help="JSON 检查记录输出路径")
@@ -52,7 +97,7 @@ async def main():
     if cfg_path is None or not cfg_path.is_file():
         parser.error(
             "未找到有效的 MCP 配置文件；请通过 --config、环境变量 ARCGIS_MCP_CONFIG "
-            "或本机配置中的 arcgis_mcp_config 指定存在的 TOML 文件"
+            "或本机配置中的 arcgis_mcp_config 指定存在的 JSON 或 TOML 文件"
         )
     if args.report.exists() and not args.overwrite:
         parser.error("检查记录已存在，请换用新路径或加 --overwrite")
@@ -60,18 +105,9 @@ async def main():
         parser.error("--project 必须是存在的 aprx 文件")
 
     try:
-        parsed_toml = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        parser.error(f"MCP 配置文件解析失败（{cfg_path}）：{exc}")
-
-    servers = parsed_toml.get("mcp_servers")
-    if not isinstance(servers, dict) or not isinstance(servers.get("arcgis-pro-bridge"), dict):
-        parser.error(
-            f"MCP 配置文件缺少 [mcp_servers.arcgis-pro-bridge] 配置段：{cfg_path}"
-        )
-    config = servers["arcgis-pro-bridge"]
-    if not config.get("command"):
-        parser.error(f"[mcp_servers.arcgis-pro-bridge] 缺少必需字段 command：{cfg_path}")
+        config = _load_bridge_server_config(cfg_path)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     try:
         from mcp import ClientSession, StdioServerParameters

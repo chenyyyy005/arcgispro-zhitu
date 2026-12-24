@@ -12,21 +12,21 @@ API Key 安全:预置模板用 __API_KEY__ 占位符,优先从本机环境变量
 (TIANDITU_KEY / MAPBOX_ACCESS_TOKEN / AMAP_KEY),避免在命令行或聊天记录中暴露明文;
 --key 仅作显式覆盖保留。生成的 lyrx 文件留在用户工作目录,skill 包内无任何真实 Key。
 
-用法:
+用法(Windows 用 py -3，macOS/Linux 用 python3):
     # 天地图影像(优先读取环境变量 TIANDITU_KEY)
-    python generate_basemap_lyrx.py --basemap tianditu_img -o D:/tmp/tianditu_img.lyrx
+    py -3 generate_basemap_lyrx.py --basemap tianditu_img -o <工作目录>/tianditu_img.lyrx
 
     # 高德影像(可不传 Key)
-    python generate_basemap_lyrx.py --basemap gaode_img -o D:/tmp/gaode.lyrx
+    py -3 generate_basemap_lyrx.py --basemap gaode_img -o <工作目录>/gaode.lyrx
 
     # Esri 世界海洋底图(无需 Key)
-    python generate_basemap_lyrx.py --basemap esri_ocean -o D:/tmp/ocean.lyrx
+    py -3 generate_basemap_lyrx.py --basemap esri_ocean -o <工作目录>/ocean.lyrx
 
     # 自定义 XYZ 瓦片
-    python generate_basemap_lyrx.py --custom-url "https://example.com/{z}/{x}/{y}.png" --layer-name 自定义底图 -o out.lyrx
+    py -3 generate_basemap_lyrx.py --custom-url "https://example.com/{z}/{x}/{y}.png" --layer-name 自定义底图 -o out.lyrx
 
     # 生成并加载到显式工程副本底层(禁用 CURRENT)
-    python generate_basemap_lyrx.py --basemap tianditu_img -o D:/tmp/img.lyrx --load-to-map --project D:/work/copy.aprx
+    "<arcgispro-py3>/python.exe" generate_basemap_lyrx.py --basemap tianditu_img -o <工作目录>/img.lyrx --load-to-map --project <工作目录>/copy.aprx
 """
 import argparse
 import json

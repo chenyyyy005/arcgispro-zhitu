@@ -12,7 +12,7 @@
       "uRI" : "CIMPATH=__/tianditu_img.json",
       "sourceModifiedTime" : { "type" : "TimeInstant" },
       "useSourceMetadata" : true,
-      "description" : "天地图影像(球面墨卡托)。加载前用 generate_basemap_lyrx.py --basemap tianditu_img --key <你的Key> 替换占位符",
+      "description" : "天地图影像(球面墨卡托)。加载前请设置本机环境变量 TIANDITU_KEY 并运行 generate_basemap_lyrx.py --basemap tianditu_img 替换占位符",
       "layerElevation" : {
         "type" : "CIMLayerElevationSurface",
         "elevationSurfaceLayerURI" : "CIMPATH=__/ground_surface.json"

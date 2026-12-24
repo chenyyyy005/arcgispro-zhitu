@@ -1,6 +1,86 @@
-# 运行环境与外部配置
+# 运行环境、依赖安装与外部配置
 
 上级入口：[SKILL.md](../SKILL.md)
+
+## 安装依赖环节（计划 → 授权 → 执行 → 复检）
+
+所有依赖按必要性分为三层；**默认先只读生成计划，获用户明确授权后再安装**，不破坏 ArcGIS Pro 默认只读 conda 环境，也不静默改写宿主配置。
+
+| 依赖层级 | 组件 | 何时需要 | 获取与安装方式 |
+| --- | --- | --- | --- |
+| 系统运行时（人工安装） | Windows + ArcGIS Pro 3.x（内置 `arcgispro-py3` 含 `arcpy`、`numpy`） | 一切本地空间分析与制图任务 | 用户自行安装并激活 ArcGIS Pro；`arcpy` 不通过 `pip`/`uv` 安装 |
+| 推荐桥接依赖（MCP） | `git` + Python 3.11+ + `uv` + [`ArcGIS-Pro-Bridge-MCP-Server`](https://github.com/Sangwxx/ArcGIS-Pro-Bridge-MCP-Server)（MIT，`uv sync` 安装 `mcp[cli]>=1.9.4`） | 本地分析、工程/GDB 盘点、断链排查、后台 ArcPy 与可选当前窗口 Add-in | 先由脚本预览计划，授权后加 `--apply` 自动克隆并同步 `.venv` |
+| 按需可选 Python 包 | `Pillow`（`PIL`）、`mcp` | 仅 `make_dem_legend_png.py` 需 `Pillow`；仅 `check_runtime.py` 需 `mcp`（已装 MCP 时可直接复用其 `.venv`） | 仅在本次任务用到且缺失时，通过 `--optional pillow,mcp --apply` 安装到当前用户 Python/venv |
+
+### 一、只读预览与授权决策
+
+1. 静默运行 `scripts/core/load_local_config.py --check` 核查本机 ArcGIS Pro 与前置工具；同时检查宿主工具列表是否已挂载 `arcgis-pro-bridge`（如 `health_check`、`inspect_project_context`、`execute_arcpy_code`）。
+2. 已挂载 `arcgis-pro-bridge` 且不缺本次所需可选包时，直接调用 `health_check(timeout_seconds=30)`，通过后跳过安装进入盘点。
+3. 未挂载 `arcgis-pro-bridge`（且需执行本地 ArcGIS Pro / ArcPy 任务）或缺少本次所需可选包时，先运行只读计划预览脚本（不传 `--apply` 绝不写入或安装）：
+   ```text
+   py -3 scripts/core/setup_dependencies.py
+   py -3 scripts/core/setup_dependencies.py --mcp-dir "<MCP安装目录>" --optional pillow
+   ```
+4. 向用户展示脚本输出的 `blockers`、`actions` 与目标安装目录，并提供两个选项等待授权：
+   - **选项 1（推荐）：授权执行依赖安装**。获批后执行下方 `--apply` 命令自动完成克隆、依赖同步与复检，再按输出的宿主配置片段完成接入。
+   - **选项 2：暂不安装 MCP，改走本机 ArcPy 直连**。仅在用户明确跳过且 `arcgis_pro_python_ready` 为真时继续，交付时如实注明未使用 MCP。
+5. 仅运行纯标准库离线脚本（如 `generate_basemap_lyrx.py`）时不阻断，顺带一句提示后续做本地制图时建议安装 MCP。
+
+### 二、授权执行与失败恢复
+
+若预览 `blockers` 提示缺少系统前置工具，先请用户补齐后重开终端（或在获授权后执行）：
+- 缺 `git`：`winget install Git.Git`
+- 缺 `uv`：PowerShell 执行 `irm https://astral.sh/uv/install.ps1 | iex` 或 `winget install astral-sh.uv`
+
+前置工具就位且用户确认目录后，执行授权安装并自动复检：
+
+```text
+# 安装 arcgis-pro-bridge MCP（克隆仓库 + uv sync + 复检）
+py -3 scripts/core/setup_dependencies.py --mcp-dir "<MCP安装目录>" --apply
+
+# 同时按需安装可选 Python 包（白名单：pillow、mcp）
+py -3 scripts/core/setup_dependencies.py --mcp-dir "<MCP安装目录>" --optional pillow,mcp --apply
+
+# 跳过 MCP，仅补装可选 Python 包
+py -3 scripts/core/setup_dependencies.py --skip-mcp --optional pillow --apply
+```
+
+- **安全与幂等**：脚本拒绝覆盖非空且非目标仓库的目录；已克隆的仓库跳过 `git clone` 直接复核；若某步因网络或权限中断，保留已完成产物并输出 `failed_step` 与 `recovery_hint`，修复后重跑同一命令即可续跑。
+- **手动等价命令**（适合自行操作）：
+  ```text
+  git clone https://github.com/Sangwxx/ArcGIS-Pro-Bridge-MCP-Server.git "<MCP安装目录>"
+  cd "<MCP安装目录>"
+  uv sync
+  ```
+
+### 三、接入宿主与连通验收
+
+`setup_dependencies.py` 会在 `client_config_snippets` 输出已填好绝对路径的配置片段。配置应写入宿主的 MCP 配置文件，不要复制到终端直接运行；服务端由宿主按 `stdio` 自动拉起，无需手动常驻终端窗口：
+
+- JSON 格式客户端（通用 `mcpServers` 结构）：
+  ```json
+  {
+    "mcpServers": {
+      "arcgis-pro-bridge": {
+        "command": "uv",
+        "args": ["run", "arcgis_mcp_server.py"],
+        "cwd": "<MCP安装目录>"
+      }
+    }
+  }
+  ```
+- TOML 格式客户端（通用 `mcp_servers` 结构）：
+  ```toml
+  [mcp_servers.arcgis-pro-bridge]
+  command = "uv"
+  args = ["run", "arcgis_mcp_server.py"]
+  cwd = "<MCP安装目录>"
+  ```
+- Windows GUI 宿主若因 PATH 隔离找不到 `uv`，改用批处理或虚拟环境 Python 绝对路径（二者任选其一）：
+  - `command`: `"cmd"`, `args`: `["/c", "<MCP安装目录>\\start-mcp-server.bat"]`
+  - `command`: `"<MCP安装目录>\\.venv\\Scripts\\python.exe"`, `args`: `["<MCP安装目录>\\arcgis_mcp_server.py"]`
+
+保存配置后完全重启 AI 客户端或刷新 MCP 列表，在对话中依次调用 `ping` 与 `health_check(timeout_seconds=30)` 核实链路与 ArcPy 正常。若 ArcGIS Pro 装在非默认目录导致探测失败，在 MCP `env` 补充 `ARCGIS_PRO_PYTHON` 或 `ARCGIS_PRO_INSTALL_DIR`。
 
 ## 零配置探测与可选外部配置
 
@@ -9,7 +89,7 @@
 1. **显式配置覆盖**（全部字段可选）：`--config` 参数 → 环境变量 `ARCGIS_PRO_CARTOGRAPHY_CONFIG` → `~/.config/arcgis-pro-cartography/config.json`。仅需固定自定义路径时，可参考 `assets/local-config.example.json` 创建。
 2. **环境变量覆盖**：`ARCGIS_PRO_PYTHON`（直接指定解释器）或 `ARCGIS_PRO_DIR`（推导 `bin/Python/envs/arcgispro-py3/python.exe`）。
 3. **自动探测兜底**：读取 Windows 注册表 `HKLM/HKCU\SOFTWARE\ESRI\ArcGISPro\InstallDir` 及常见安装路径定位内置 ArcPy Python。
-4. 新任务可先静默运行 `scripts/core/load_local_config.py --check`，快速确认 ArcPy 解释器是否就位（未配置外部 JSON 时正常退出并给出探测结果）。
+4. 新任务先静默运行 `scripts/core/load_local_config.py --check`，一次确认 ArcPy 解释器与 `mcp_setup`（`git`/`uv`/Python 版本）状态（未配置外部 JSON 时正常退出并输出探测结果）。
 
 ## MCP Bridge 与 ArcPy 通道
 
@@ -25,4 +105,4 @@
 - **新建工程**：不把 `ArcGISProject("NEW")` 当作通用建工程接口；新工程从空白模板或已有可复用工程另存副本。
 - **扩展许可**：调用 Spatial Analyst、Network Analyst 等工具前先用 `arcpy.CheckExtension` 检查，只签出本次实际用到的扩展，并在 `finally` 中归还。
 - **路径与对象区分**：传给 ArcPy 的路径先用 `Path.resolve()` 规范分隔符；独立 `Table` 与图层接口不同，不对 `Table` 调用图层专属方法。
-- **专项脚本复查**：需要独立复查 MCP 配置与真实 ArcPy 工程读取时，可在安装了 Python `mcp` 包的环境中运行 `scripts/core/check_runtime.py --config <toml> --project <aprx> --report <新json>`（支持 `ARCGIS_MCP_CONFIG` 环境变量、`--timeout` 与 `--overwrite`）。
+- **专项脚本复查**：需要独立复查 MCP 配置与真实 ArcPy 工程读取时，可在安装了 Python `mcp` 包的环境（或 MCP 仓库 `.venv`）中运行 `scripts/core/check_runtime.py --config <json_or_toml> --project <aprx> --report <新json>`（同时支持 JSON `mcpServers` 与 TOML `mcp_servers`，支持 `ARCGIS_MCP_CONFIG`、`--timeout` 与 `--overwrite`）。

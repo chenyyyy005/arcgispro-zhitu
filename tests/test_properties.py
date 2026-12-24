@@ -18,6 +18,7 @@ import os
 import random
 import re
 import runpy
+import subprocess
 import sys
 import tempfile
 import types
@@ -215,6 +216,50 @@ class TestLoadLocalConfigProperties(unittest.TestCase):
                 rep = self._run_main(["--config", str(p), "--check"], {})
                 self.assertTrue(rep["config_exists"])
                 self.assertTrue(len(rep["warnings"]) >= 1)
+
+    def test_mcp_setup_prerequisite_discovery_and_guidance_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_cfg = os.path.join(tmp, "absent_config.json")
+            fake_uv = Path(tmp) / "uv.exe"
+            fake_uv.write_text("", encoding="utf-8")
+
+            # 1. Both git & uv available -> empty missing_prerequisites (under Python 3.11+)
+            with mock.patch.object(self.mod.shutil, "which", side_effect=lambda cmd: f"/bin/{cmd}"), \
+                 mock.patch.object(self.mod, "_find_uv_executable", return_value=str(fake_uv)):
+                rep_ready = self._run_main(["--config", missing_cfg, "--check"], {})
+            mcp_ready = rep_ready["mcp_setup"]
+            self.assertEqual(mcp_ready["server_name"], "arcgis-pro-bridge")
+            self.assertEqual(mcp_ready["repo_url"], "https://github.com/Sangwxx/ArcGIS-Pro-Bridge-MCP-Server")
+            self.assertTrue(mcp_ready["git_ready"])
+            self.assertTrue(mcp_ready["uv_ready"])
+            if sys.version_info >= (3, 11):
+                self.assertEqual(mcp_ready["missing_prerequisites"], [])
+
+            # 2. Missing git & uv -> reported in missing_prerequisites without polluting warnings
+            with mock.patch.object(self.mod.shutil, "which", return_value=None), \
+                 mock.patch.object(self.mod, "_find_uv_executable", return_value=None):
+                rep_miss = self._run_main(["--config", missing_cfg, "--check"], {})
+            mcp_miss = rep_miss["mcp_setup"]
+            self.assertFalse(mcp_miss["git_ready"])
+            self.assertFalse(mcp_miss["uv_ready"])
+            self.assertIn("git", mcp_miss["missing_prerequisites"])
+            self.assertIn("uv", mcp_miss["missing_prerequisites"])
+            self.assertNotIn("git", "\n".join(rep_miss["warnings"]))
+            self.assertNotIn("uv", "\n".join(rep_miss["warnings"]))
+
+            # 3. --no-check skips PATH/disk probing for MCP prerequisites
+            rep_nocheck = self._run_main(["--config", missing_cfg, "--no-check"], {})
+            self.assertIsNone(rep_nocheck["mcp_setup"]["git_ready"])
+            self.assertIsNone(rep_nocheck["mcp_setup"]["uv_ready"])
+            self.assertEqual(rep_nocheck["mcp_setup"]["missing_prerequisites"], [])
+
+        # 4. Entry-point docs include MCP onboarding and official upstream repo URL
+        skill_text = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        runtime_text = (SKILL_ROOT / "references" / "runtime-and-config.md").read_text(encoding="utf-8")
+        self.assertIn("arcgis-pro-bridge", skill_text)
+        self.assertIn("references/runtime-and-config.md", skill_text)
+        self.assertIn("https://github.com/Sangwxx/ArcGIS-Pro-Bridge-MCP-Server", runtime_text)
+        self.assertIn("uv sync", runtime_text)
 
 
 class TestGenerateBasemapLyrxProperties(unittest.TestCase):
@@ -1165,6 +1210,56 @@ class TestCheckRuntimeProperties(unittest.TestCase):
                 self.assertNotIn("UnicodeDecodeError", stderr)
                 self.assertNotIn("Traceback", stderr)
 
+    def test_json_mcp_config_parsing_and_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Valid JSON with mcpServers (standard desktop/IDE clients)
+            valid_json = Path(tmp) / "mcp_config.json"
+            valid_json.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "arcgis-pro-bridge": {
+                                "command": "uv",
+                                "args": ["run", "arcgis_mcp_server.py"],
+                                "cwd": tmp,
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = self.mod._load_bridge_server_config(valid_json)
+            self.assertEqual(cfg["command"], "uv")
+            self.assertEqual(cfg["args"], ["run", "arcgis_mcp_server.py"])
+
+            # Valid JSON using snake_case mcp_servers
+            valid_snake = Path(tmp) / "mcp_snake.json"
+            valid_snake.write_text(
+                json.dumps({"mcp_servers": {"arcgis-pro-bridge": {"command": "python.exe"}}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(self.mod._load_bridge_server_config(valid_snake)["command"], "python.exe")
+
+            # Invalid JSON payloads fail cleanly via CLI with exit 2
+            report_path = os.path.join(tmp, "report_json.json")
+            missing_local = os.path.join(tmp, "no_local.json")
+            bad_jsons = [
+                "{broken json",
+                "[]",
+                json.dumps({"mcpServers": {}}),
+                json.dumps({"mcpServers": {"arcgis-pro-bridge": {"args": []}}}),
+                json.dumps({"mcpServers": {"arcgis-pro-bridge": {"command": "   "}}}),
+            ]
+            for idx, payload in enumerate(bad_jsons):
+                jpath = Path(tmp) / f"bad_{idx}.json"
+                jpath.write_text(payload, encoding="utf-8")
+                rc, _, stderr = self._run_check_runtime(
+                    ["--config", str(jpath), "--report", report_path],
+                    {"ARCGIS_PRO_CARTOGRAPHY_CONFIG": missing_local},
+                )
+                self.assertEqual(rc, 2, f"Expected clean exit 2 for bad_{idx}.json")
+                self.assertNotIn("Traceback", stderr)
+
 
 class TestRound2CounterexampleProperties(unittest.TestCase):
     """Round-2 regressions: CE-13 (build_layout), CE-23/24/#23-P1 (apply_theme),
@@ -1469,6 +1564,212 @@ class TestRound2CounterexampleProperties(unittest.TestCase):
             self.assertEqual(len(parts), k, f"Wrong object count for blob={blob!r}")
             parsed = [json.loads(p) for p in parts]
             self.assertEqual(parsed, objs)
+
+
+class TestSetupDependenciesProperties(unittest.TestCase):
+    """Property 8: setup_dependencies.py read-only plan, safety blockers, and idempotent --apply."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = _load_module(
+            "prop_setup_dependencies",
+            SCRIPTS_DIR / "core" / "setup_dependencies.py",
+        )
+
+    def _run_cli(self, argv: list[str], env_overrides: dict[str, str] | None = None):
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        clean_env = {
+            "ARCGIS_MCP_DIR": "",
+            "ARCGIS_PRO_CARTOGRAPHY_CONFIG": "",
+        }
+        if env_overrides:
+            clean_env.update(env_overrides)
+        with mock.patch.dict(os.environ, clean_env, clear=False), \
+             contextlib.redirect_stdout(out_buf), \
+             contextlib.redirect_stderr(err_buf):
+            try:
+                rc = self.mod.main(argv)
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else 1
+        return rc, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_plan_mode_is_readonly_and_validates_optional_whitelist(self):
+        rng = random.Random(SEED + 901)
+        with tempfile.TemporaryDirectory() as tmp:
+            target_dir = Path(tmp) / "fresh_mcp_dir"
+            missing_cfg = str(Path(tmp) / "no_cfg.json")
+            sub_spy = mock.Mock(side_effect=AssertionError("Plan mode must never run subprocesses"))
+
+            with mock.patch.object(self.mod, "_is_windows", return_value=True), \
+                 mock.patch.object(self.mod.subprocess, "run", sub_spy), \
+                 mock.patch.object(self.mod.load_local_config.shutil, "which", side_effect=lambda c: f"/bin/{c}"), \
+                 mock.patch.object(self.mod.load_local_config, "_find_uv_executable", return_value="/bin/uv"):
+                rc, stdout, stderr = self._run_cli(
+                    ["--mcp-dir", str(target_dir), "--config", missing_cfg, "--optional", " Pillow , mcp, pillow "]
+                )
+            self.assertEqual(rc, 0, stderr)
+            self.assertFalse(target_dir.exists(), "Plan mode must not create target_dir")
+            sub_spy.assert_not_called()
+
+            data = json.loads(stdout)
+            self.assertEqual(data["mode"], "plan")
+            self.assertEqual(data["requested_optional"], ["pillow", "mcp"])
+            snippets = data["client_config_snippets"]
+            for key in ("json_uv", "json_bat_windows_gui", "json_venv_python", "toml_uv"):
+                self.assertIn(key, snippets)
+            self.assertEqual(
+                snippets["json_uv"]["mcpServers"]["arcgis-pro-bridge"]["cwd"],
+                str(target_dir.resolve()),
+            )
+
+            # Fuzz invalid --optional package names -> exit 2 without traceback
+            for _ in range(12):
+                bad_pkg = f"evil_{_rand_token(rng, 4, 10)}"
+                rc_bad, _, err_bad = self._run_cli(
+                    ["--mcp-dir", str(target_dir), "--optional", f"pillow,{bad_pkg}"]
+                )
+                self.assertEqual(rc_bad, 2)
+                self.assertIn(bad_pkg, err_bad)
+                self.assertNotIn("Traceback", err_bad)
+
+    def test_apply_safety_blockers_and_non_windows_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_cfg = str(Path(tmp) / "no_cfg.json")
+            sub_spy = mock.Mock(side_effect=AssertionError("Blocked --apply must never run subprocesses"))
+
+            # 1. Non-empty unrelated directory -> rejected (exit 2)
+            dirty_dir = Path(tmp) / "existing_user_data"
+            dirty_dir.mkdir()
+            (dirty_dir / "keep.txt").write_text("important", encoding="utf-8")
+            with mock.patch.object(self.mod, "_is_windows", return_value=True), \
+                 mock.patch.object(self.mod.subprocess, "run", sub_spy), \
+                 mock.patch.object(self.mod.load_local_config.shutil, "which", side_effect=lambda c: f"/bin/{c}"), \
+                 mock.patch.object(self.mod.load_local_config, "_find_uv_executable", return_value="/bin/uv"):
+                rc, stdout, _ = self._run_cli(["--mcp-dir", str(dirty_dir), "--config", missing_cfg, "--apply"])
+            self.assertEqual(rc, 2)
+            out = json.loads(stdout)
+            self.assertFalse(out["ok"])
+            self.assertEqual(out["failed_step"], "preflight_blockers")
+            self.assertTrue((dirty_dir / "keep.txt").is_file())
+
+            # 2. Missing git & uv -> blocked with exit 2 and clear blockers
+            clean_dir = Path(tmp) / "new_mcp"
+            with mock.patch.object(self.mod, "_is_windows", return_value=True), \
+                 mock.patch.object(self.mod.subprocess, "run", sub_spy), \
+                 mock.patch.object(self.mod.load_local_config.shutil, "which", return_value=None), \
+                 mock.patch.object(self.mod.load_local_config, "_find_uv_executable", return_value=None):
+                rc2, stdout2, _ = self._run_cli(["--mcp-dir", str(clean_dir), "--config", missing_cfg, "--apply"])
+            self.assertEqual(rc2, 2)
+            joined = "\n".join(json.loads(stdout2)["blockers"])
+            self.assertIn("git", joined)
+            self.assertIn("uv", joined)
+
+            # 3. Non-Windows platform blocks MCP install unless --skip-mcp
+            with mock.patch.object(self.mod, "_is_windows", return_value=False), \
+                 mock.patch.object(self.mod.subprocess, "run", sub_spy):
+                rc3, stdout3, _ = self._run_cli(["--mcp-dir", str(clean_dir), "--config", missing_cfg, "--apply"])
+                rc4, stdout4, _ = self._run_cli(
+                    ["--mcp-dir", str(clean_dir), "--config", missing_cfg, "--skip-mcp", "--apply"]
+                )
+            self.assertEqual(rc3, 2)
+            self.assertIn("Windows", "\n".join(json.loads(stdout3)["blockers"]))
+            self.assertEqual(rc4, 0)
+            self.assertTrue(json.loads(stdout4)["ok"])
+            sub_spy.assert_not_called()
+
+    def test_apply_idempotent_execution_post_check_and_failure_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mcp_dir = Path(tmp) / "bridge_repo"
+            missing_cfg = str(Path(tmp) / "no_cfg.json")
+            calls: list[tuple[list[str], str | None, bool]] = []
+            pil_installed = {"state": False}
+
+            def _fake_find_spec(name: str):
+                if name == "PIL":
+                    return object() if pil_installed["state"] else None
+                return None
+
+            def _fake_run(cmd, cwd=None, capture_output=True, text=True, encoding=None, errors=None, shell=False, check=False):
+                calls.append((list(cmd), cwd, shell))
+                if cmd[0].endswith("git") and "clone" in cmd:
+                    dest = Path(cmd[-1])
+                    dest.mkdir(parents=True, exist_ok=True)
+                    (dest / "arcgis_mcp_server.py").write_text("# stub\n", encoding="utf-8")
+                    (dest / "start-mcp-server.bat").write_text("@echo off\n", encoding="utf-8")
+                elif cmd[0].endswith("uv") and cmd[1] == "sync":
+                    venv_py = Path(cwd) / ".venv" / "Scripts" / "python.exe"
+                    venv_py.parent.mkdir(parents=True, exist_ok=True)
+                    venv_py.write_text("", encoding="utf-8")
+                elif "pip" in cmd and "Pillow" in cmd:
+                    pil_installed["state"] = True
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+            with mock.patch.object(self.mod, "_is_windows", return_value=True), \
+                 mock.patch.object(self.mod.subprocess, "run", side_effect=_fake_run), \
+                 mock.patch.object(self.mod.importlib.util, "find_spec", side_effect=_fake_find_spec), \
+                 mock.patch.object(self.mod.load_local_config.shutil, "which", side_effect=lambda c: f"/bin/{c}"), \
+                 mock.patch.object(self.mod.load_local_config, "_find_uv_executable", return_value="/bin/uv"):
+                # First --apply: runs git clone, uv sync, and pip install Pillow
+                rc1, out1, err1 = self._run_cli(
+                    ["--mcp-dir", str(mcp_dir), "--config", missing_cfg, "--optional", "pillow", "--apply"]
+                )
+                self.assertEqual(rc1, 0, err1)
+                res1 = json.loads(out1)
+                self.assertTrue(res1["ok"])
+                self.assertEqual([e["id"] for e in res1["executed"]], ["clone_mcp_repo", "sync_mcp_venv", "install_optional_pillow"])
+                self.assertTrue(all(shell is False for _, _, shell in calls))
+
+                # Second --apply (idempotent rerun): zero commands executed, still ok
+                calls.clear()
+                rc2, out2, err2 = self._run_cli(
+                    ["--mcp-dir", str(mcp_dir), "--config", missing_cfg, "--optional", "pillow", "--apply"]
+                )
+                self.assertEqual(rc2, 0, err2)
+                res2 = json.loads(out2)
+                self.assertTrue(res2["ok"])
+                self.assertEqual(res2["executed"], [])
+                self.assertEqual(calls, [])
+
+            # Simulated uv sync failure preserves cloned repo & returns exit 1 with recovery hint
+            fail_dir = Path(tmp) / "fail_repo"
+            fail_dir.mkdir()
+            (fail_dir / "arcgis_mcp_server.py").write_text("# stub\n", encoding="utf-8")
+            fail_proc = subprocess.CompletedProcess(["/bin/uv", "sync"], 1, stdout="", stderr="network timeout")
+            with mock.patch.object(self.mod, "_is_windows", return_value=True), \
+                 mock.patch.object(self.mod.subprocess, "run", return_value=fail_proc), \
+                 mock.patch.object(self.mod.load_local_config.shutil, "which", side_effect=lambda c: f"/bin/{c}"), \
+                 mock.patch.object(self.mod.load_local_config, "_find_uv_executable", return_value="/bin/uv"):
+                rc3, out3, _ = self._run_cli(["--mcp-dir", str(fail_dir), "--config", missing_cfg, "--apply"])
+            self.assertEqual(rc3, 1)
+            res3 = json.loads(out3)
+            self.assertFalse(res3["ok"])
+            self.assertEqual(res3["failed_step"], "sync_mcp_venv")
+            self.assertIn("network timeout", res3["executed"][0]["stderr_tail"])
+            self.assertTrue((fail_dir / "arcgis_mcp_server.py").is_file())
+
+    def test_apply_ready_venv_succeeds_even_without_git_or_uv_in_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ready_dir = Path(tmp) / "already_ready_mcp"
+            ready_dir.mkdir()
+            (ready_dir / "arcgis_mcp_server.py").write_text("# ready\n", encoding="utf-8")
+            venv_py = ready_dir / ".venv" / "Scripts" / "python.exe"
+            venv_py.parent.mkdir(parents=True, exist_ok=True)
+            venv_py.write_text("", encoding="utf-8")
+            missing_cfg = str(Path(tmp) / "no_cfg.json")
+            sub_spy = mock.Mock(side_effect=AssertionError("Ready repo+venv should need zero subprocesses"))
+
+            with mock.patch.object(self.mod, "_is_windows", return_value=True), \
+                 mock.patch.object(self.mod.subprocess, "run", sub_spy), \
+                 mock.patch.object(self.mod.load_local_config.shutil, "which", return_value=None), \
+                 mock.patch.object(self.mod.load_local_config, "_find_uv_executable", return_value=None):
+                rc, out, err = self._run_cli(["--mcp-dir", str(ready_dir), "--config", missing_cfg, "--apply"])
+
+            self.assertEqual(rc, 0, err)
+            res = json.loads(out)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["blockers"], [])
+            self.assertEqual(res["executed"], [])
+            sub_spy.assert_not_called()
 
 
 if __name__ == "__main__":

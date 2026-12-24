@@ -24,14 +24,14 @@
 ```powershell
 # 天地图影像(优先读取本机环境变量 TIANDITU_KEY，不把明文写进命令历史)
 $env:TIANDITU_KEY = "<你的天地图服务端Key>"
-python scripts/basemap/generate_basemap_lyrx.py --basemap tianditu_img -o D:/tmp/img.lyrx
+py -3 scripts/basemap/generate_basemap_lyrx.py --basemap tianditu_img -o <工作目录>/img.lyrx
 
 # 高德影像(无需 Key)
-python scripts/basemap/generate_basemap_lyrx.py --basemap gaode_img -o D:/tmp/gaode.lyrx
+py -3 scripts/basemap/generate_basemap_lyrx.py --basemap gaode_img -o <工作目录>/gaode.lyrx
 
 # Esri Wayback 历史影像(需先查日期，默认生成稳定 XYZ 瓦片)
-python scripts/basemap/list_wayback_dates.py --latest
-python scripts/basemap/load_wayback_history.py --date 2024-11-18 -o D:/tmp/wayback.lyrx
+py -3 scripts/basemap/list_wayback_dates.py --latest
+py -3 scripts/basemap/load_wayback_history.py --date 2024-11-18 -o <工作目录>/wayback.lyrx
 ```
 
 ## 安全提醒

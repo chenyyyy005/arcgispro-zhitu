@@ -29,7 +29,7 @@
 
 ```powershell
 $env:TIANDITU_KEY = "<你的天地图服务端tk>"
-python scripts/basemap/generate_basemap_lyrx.py --basemap tianditu_img -o D:/tmp/img.lyrx
+py -3 scripts/basemap/generate_basemap_lyrx.py --basemap tianditu_img -o <工作目录>/img.lyrx
 ```
 
 ---
@@ -51,9 +51,10 @@ python scripts/basemap/generate_basemap_lyrx.py --basemap tianditu_img -o D:/tmp
 
 ### 用法
 
-高德底图默认 `generate_basemap_lyrx.py --basemap gaode_img` **不传 Key** 也能用(裸连),合规场景传 `--key`:
-```bash
-python scripts/basemap/generate_basemap_lyrx.py --basemap gaode_img --key <高德Key> --output D:/tmp/gaode.lyrx
+高德底图默认 `generate_basemap_lyrx.py --basemap gaode_img` **不传 Key** 也能用（裸连）；合规场景优先通过环境变量传入：
+```powershell
+$env:AMAP_KEY = "<你的高德Key>"
+py -3 scripts/basemap/generate_basemap_lyrx.py --basemap gaode_img -o <工作目录>/gaode.lyrx
 ```
 
 ---
@@ -79,7 +80,7 @@ python scripts/basemap/generate_basemap_lyrx.py --basemap gaode_img --key <高�
 
 ```powershell
 $env:MAPBOX_ACCESS_TOKEN = "pk.<你的token>"
-python scripts/basemap/generate_basemap_lyrx.py --basemap mapbox_img -o D:/tmp/mapbox.lyrx
+py -3 scripts/basemap/generate_basemap_lyrx.py --basemap mapbox_img -o <工作目录>/mapbox.lyrx
 ```
 
 **注**:token 较长且含特殊字符,命令行传入时建议加引号。
@@ -116,4 +117,4 @@ python scripts/basemap/generate_basemap_lyrx.py --basemap mapbox_img -o D:/tmp/m
 | World Ocean Base | `https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Base/MapServer/tile/{level}/{row}/{col}`（用 `server.` 子域，避开国内 SSL 易失败的 `services.`） | 海洋底图 |
 | World Hillshade | `https://server.arcgisonline.com/ArcGIS/rest/services/Elevation/World_Hillshade/MapServer/tile/{level}/{row}/{col}`（用 `server.` 子域） | 地形阴影 |
 
-**推荐**:无 Key 场景优先用这三个 + Google 影像(非官方但免 Key),覆盖大部分底图需求。
+**推荐**:无 Key 场景优先使用上述官方 Esri 服务（Wayback 历史影像、实时影像、海洋与山影），稳定性最佳；脚本中另保留非官方 `google_img` 镜像预设，仅作备选且不保证长期可用。

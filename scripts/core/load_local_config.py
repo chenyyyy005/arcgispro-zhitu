@@ -6,12 +6,15 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
 ENV_VAR = "ARCGIS_PRO_CARTOGRAPHY_CONFIG"
 DEFAULT_CONFIG_REL = Path(".config") / "arcgis-pro-cartography" / "config.json"
 PRO_PYTHON_REL = Path("bin") / "Python" / "envs" / "arcgispro-py3" / "python.exe"
+MCP_SERVER_NAME = "arcgis-pro-bridge"
+MCP_REPO_URL = "https://github.com/Sangwxx/ArcGIS-Pro-Bridge-MCP-Server"
 COMMON_PRO_DIRS = (
     Path(r"C:\Program Files\ArcGIS\Pro"),
     Path(r"D:\Program Files\ArcGIS\Pro"),
@@ -77,6 +80,64 @@ def discover_arcgis_pro() -> tuple[str | None, str | None, str | None]:
     return None, None, None
 
 
+def _find_uv_executable() -> str | None:
+    """查找本机 uv 可执行文件（先查 PATH，再查常见用户安装目录）。"""
+    found = shutil.which("uv")
+    if found:
+        return found
+
+    home = Path.home()
+    candidates = [
+        home / ".local" / "bin" / "uv.exe",
+        home / ".cargo" / "bin" / "uv.exe",
+        home / ".local" / "bin" / "uv",
+    ]
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        candidates.insert(1, Path(local_app_data) / "Programs" / "uv" / "uv.exe")
+
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand.resolve())
+    return None
+
+
+def discover_mcp_prerequisites(check_paths: bool = True) -> dict[str, object]:
+    """只读探测安装 arcgis-pro-bridge MCP 所需的前置工具（git / uv / Python 3.11+）。"""
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    py_ok = sys.version_info >= (3, 11)
+    info: dict[str, object] = {
+        "server_name": MCP_SERVER_NAME,
+        "repo_url": MCP_REPO_URL,
+        "python_version": py_ver,
+        "python_311_plus": py_ok,
+        "git_ready": None,
+        "git_path": None,
+        "uv_ready": None,
+        "uv_path": None,
+        "missing_prerequisites": [],
+    }
+    if not check_paths:
+        return info
+
+    git_path = shutil.which("git")
+    uv_path = _find_uv_executable()
+    info["git_ready"] = bool(git_path)
+    info["git_path"] = git_path
+    info["uv_ready"] = bool(uv_path)
+    info["uv_path"] = uv_path
+
+    missing: list[str] = []
+    if not py_ok:
+        missing.append("python>=3.11")
+    if not git_path:
+        missing.append("git")
+    if not uv_path:
+        missing.append("uv")
+    info["missing_prerequisites"] = missing
+    return info
+
+
 def inspect_local_config(
     config_path: Path,
     check_paths: bool = True,
@@ -92,6 +153,7 @@ def inspect_local_config(
         "discovery_source": None,
         "arcgis_mcp_config": None,
         "arcgis_mcp_config_ready": False,
+        "mcp_setup": discover_mcp_prerequisites(check_paths=check_paths),
         "output_policy": {},
         "map_defaults": {},
         "warnings": [],
