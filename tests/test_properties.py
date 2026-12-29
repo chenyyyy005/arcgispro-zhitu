@@ -1772,5 +1772,169 @@ class TestSetupDependenciesProperties(unittest.TestCase):
             sub_spy.assert_not_called()
 
 
+class TestCheckMcpProperties(unittest.TestCase):
+    """Property 9: check_mcp.py startup status classification, config verification, and SKILL entry contract."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = _load_module(
+            "prop_check_mcp",
+            SCRIPTS_DIR / "core" / "check_mcp.py",
+        )
+
+    def _run_cli(self, argv: list[str], env_overrides: dict[str, str] | None = None):
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        clean_env = {
+            "ARCGIS_MCP_CONFIG": "",
+            "ARCGIS_MCP_DIR": "",
+            "ARCGIS_PRO_CARTOGRAPHY_CONFIG": "",
+        }
+        if env_overrides:
+            clean_env.update(env_overrides)
+        with mock.patch.dict(os.environ, clean_env, clear=False), \
+             contextlib.redirect_stdout(out_buf), \
+             contextlib.redirect_stderr(err_buf):
+            try:
+                rc = self.mod.main(argv)
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else 1
+        return rc, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_status_transitions_across_host_installed_partial_missing_and_platform(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_local = str(Path(tmp) / "no_local.json")
+            empty_dir = Path(tmp) / "absent_mcp"
+
+            # 1. Host mounted -> host_mounted_verify_required; --require-ready exits 0
+            with mock.patch.object(self.mod.setup_dependencies, "_is_windows", return_value=True):
+                rc_h, out_h, err_h = self._run_cli(
+                    ["--host-mounted", "--mcp-dir", str(empty_dir), "--local-config", missing_local, "--require-ready"]
+                )
+            self.assertEqual(rc_h, 0, err_h)
+            rep_h = json.loads(out_h)
+            self.assertEqual(rep_h["status"], "host_mounted_verify_required")
+            self.assertEqual(rep_h["next_action"], "call_health_check")
+
+            # 2. Not installed -> not_installed; default exits 0, --require-ready exits 2
+            with mock.patch.object(self.mod.setup_dependencies, "_is_windows", return_value=True):
+                rc_n0, out_n0, _ = self._run_cli(["--mcp-dir", str(empty_dir), "--local-config", missing_local])
+                rc_n2, _, _ = self._run_cli(
+                    ["--mcp-dir", str(empty_dir), "--local-config", missing_local, "--require-ready"]
+                )
+            self.assertEqual(rc_n0, 0)
+            self.assertEqual(rc_n2, 2)
+            self.assertEqual(json.loads(out_n0)["status"], "not_installed")
+
+            # 3. Repo cloned without .venv -> repo_partial_needs_sync
+            partial_dir = Path(tmp) / "partial_mcp"
+            partial_dir.mkdir()
+            (partial_dir / "arcgis_mcp_server.py").write_text("# stub\n", encoding="utf-8")
+            with mock.patch.object(self.mod.setup_dependencies, "_is_windows", return_value=True):
+                rc_p, out_p, _ = self._run_cli(["--mcp-dir", str(partial_dir), "--local-config", missing_local])
+            self.assertEqual(rc_p, 0)
+            self.assertEqual(json.loads(out_p)["status"], "repo_partial_needs_sync")
+
+            # 4. Repo + .venv present without host mount -> installed_not_mounted
+            venv_py = partial_dir / ".venv" / "Scripts" / "python.exe"
+            venv_py.parent.mkdir(parents=True, exist_ok=True)
+            venv_py.write_text("", encoding="utf-8")
+            with mock.patch.object(self.mod.setup_dependencies, "_is_windows", return_value=True):
+                rc_i, out_i, _ = self._run_cli(["--mcp-dir", str(partial_dir), "--local-config", missing_local])
+            self.assertEqual(rc_i, 0)
+            rep_i = json.loads(out_i)
+            self.assertEqual(rep_i["status"], "installed_not_mounted")
+            self.assertEqual(rep_i["next_action"], "register_or_restart_client")
+
+            # 5. Non-Windows without host mount -> unsupported_platform
+            with mock.patch.object(self.mod.setup_dependencies, "_is_windows", return_value=False):
+                rc_u, out_u, _ = self._run_cli(["--mcp-dir", str(empty_dir), "--local-config", missing_local])
+            self.assertEqual(rc_u, 0)
+            self.assertEqual(json.loads(out_u)["status"], "unsupported_platform")
+
+    def test_config_validation_broken_command_and_derived_mcp_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_local = str(Path(tmp) / "no_local.json")
+            repo_dir = Path(tmp) / "bridge_dir"
+            repo_dir.mkdir()
+            server_py = repo_dir / "arcgis_mcp_server.py"
+            server_py.write_text("# server\n", encoding="utf-8")
+            venv_py = repo_dir / ".venv" / "Scripts" / "python.exe"
+            venv_py.parent.mkdir(parents=True, exist_ok=True)
+            venv_py.write_text("", encoding="utf-8")
+
+            # Valid JSON config pointing to real venv python + server script -> derives repo_dir automatically
+            good_cfg = Path(tmp) / "good_mcp.json"
+            good_cfg.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "arcgis-pro-bridge": {
+                                "command": str(venv_py),
+                                "args": [str(server_py)],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.object(self.mod.setup_dependencies, "_is_windows", return_value=True):
+                rc_ok, out_ok, err_ok = self._run_cli(["--config", str(good_cfg), "--local-config", missing_local])
+            self.assertEqual(rc_ok, 0, err_ok)
+            rep_ok = json.loads(out_ok)
+            self.assertEqual(rep_ok["status"], "installed_not_mounted")
+            self.assertEqual(rep_ok["mcp_dir"]["source"], "mcp_config")
+            self.assertEqual(Path(rep_ok["mcp_dir"]["path"]).resolve(), repo_dir.resolve())
+            self.assertTrue(rep_ok["mcp_config"]["command_ready"])
+
+            # Broken config: missing command file or missing script arg -> configured_broken
+            bad_cmd_cfg = Path(tmp) / "bad_cmd.json"
+            bad_cmd_cfg.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "arcgis-pro-bridge": {
+                                "command": str(Path(tmp) / "nonexistent_python.exe"),
+                                "args": [str(server_py)],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            bad_arg_cfg = Path(tmp) / "bad_arg.json"
+            bad_arg_cfg.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "arcgis-pro-bridge": {
+                                "command": str(venv_py),
+                                "args": [str(repo_dir / "missing_server.py")],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            malformed_cfg = Path(tmp) / "malformed.toml"
+            malformed_cfg.write_text("[mcp_servers.other]\ncommand = 'x'\n", encoding="utf-8")
+
+            for cfg in (bad_cmd_cfg, bad_arg_cfg, malformed_cfg, Path(tmp) / "missing_file.json"):
+                with mock.patch.object(self.mod.setup_dependencies, "_is_windows", return_value=True):
+                    rc_b, out_b, _ = self._run_cli(["--config", str(cfg), "--local-config", missing_local])
+                self.assertEqual(rc_b, 0)
+                rep_b = json.loads(out_b)
+                self.assertEqual(rep_b["status"], "configured_broken", f"Unexpected status for {cfg.name}: {rep_b}")
+                self.assertIsNotNone(rep_b["mcp_config"]["error"])
+
+    def test_skill_startup_mcp_check_contract(self):
+        skill_text = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        check_idx = skill_text.find("## 启用时 MCP 检测")
+        route_idx = skill_text.find("## 模式路由")
+        self.assertGreater(check_idx, 0, "SKILL.md missing startup MCP check heading")
+        self.assertGreater(route_idx, check_idx, "Startup MCP check must precede 模式路由")
+        self.assertIn("scripts/core/check_mcp.py", skill_text)
+        self.assertIn("health_check", skill_text)
+
+
 if __name__ == "__main__":
     unittest.main()

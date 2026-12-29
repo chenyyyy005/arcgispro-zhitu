@@ -1,6 +1,31 @@
-# 运行环境、依赖安装与外部配置
+# 运行环境、MCP 检测、依赖安装与外部配置
 
 上级入口：[SKILL.md](../SKILL.md)
+
+## 启用时 MCP 检测
+
+每次启用本 Skill 时，优先运行纯标准库脚本 `scripts/core/check_mcp.py` 查清本机与客户端的 `arcgis-pro-bridge` MCP 状态（只读、零网络、默认退出码 `0`）：
+
+```text
+# 启用静默检测（若当前宿主工具列表已见 health_check 等工具，追加 --host-mounted）
+py -3 scripts/core/check_mcp.py
+py -3 scripts/core/check_mcp.py --host-mounted
+
+# 可选：显式指定 MCP 配置文件或本地仓库目录；加 --probe 执行真实 stdio ping + health_check
+py -3 scripts/core/check_mcp.py --config "<mcp_config.json>" --probe
+py -3 scripts/core/check_mcp.py --mcp-dir "<MCP安装目录>" --require-ready
+```
+
+按返回的 `status` 分流处理：
+
+| `status` | 含义 | Agent 处理动作 |
+| --- | --- | --- |
+| `host_mounted_verify_required` | 当前宿主已挂载 `arcgis-pro-bridge` | 立即调用 `health_check(timeout_seconds=30)`；通过即开工，失败则调 `detect_arcgis_environment` / `doctor` 排查 |
+| `installed_not_mounted` | 本机已装好仓库与 `.venv`（或配置有效），但客户端未生效 | 直接展示 `client_config_snippets`，提醒写入宿主配置并重启/刷新客户端后复检，不重复克隆 |
+| `configured_broken` | 找到 MCP 配置文件，但解析失败、缺段或启动命令/脚本路径失效 | 报告 `mcp_config.error`，引导修复配置路径或补跑 `setup_dependencies.py --apply` |
+| `repo_partial_needs_sync` | 已找到仓库目录但缺少 `.venv` | 经用户确认后执行 `setup_dependencies.py --mcp-dir "<目录>" --apply` 完成 `uv sync` |
+| `not_installed` | 未挂载且本机未检测到 MCP 仓库与配置 | 本地 ArcGIS Pro 任务先停住进入下方「安装依赖环节」；纯标准库离线脚本顺带提示不阻断 |
+| `unsupported_platform` | 非 Windows 系统 | 提示本地 ArcGIS Pro/MCP 仅支持 Windows，仅执行纯标准库离线脚本 |
 
 ## 安装依赖环节（计划 → 授权 → 执行 → 复检）
 
@@ -14,17 +39,16 @@
 
 ### 一、只读预览与授权决策
 
-1. 静默运行 `scripts/core/load_local_config.py --check` 核查本机 ArcGIS Pro 与前置工具；同时检查宿主工具列表是否已挂载 `arcgis-pro-bridge`（如 `health_check`、`inspect_project_context`、`execute_arcpy_code`）。
-2. 已挂载 `arcgis-pro-bridge` 且不缺本次所需可选包时，直接调用 `health_check(timeout_seconds=30)`，通过后跳过安装进入盘点。
-3. 未挂载 `arcgis-pro-bridge`（且需执行本地 ArcGIS Pro / ArcPy 任务）或缺少本次所需可选包时，先运行只读计划预览脚本（不传 `--apply` 绝不写入或安装）：
+1. 承接上方 `scripts/core/check_mcp.py` 检测结果：若 `status` 为 `host_mounted_verify_required` 且调用 `health_check(timeout_seconds=30)` 通过，同时不缺本次所需可选包，直接跳过安装进入盘点。
+2. 若检测返回 `not_installed` / `repo_partial_needs_sync`（且需执行本地 ArcGIS Pro / ArcPy 任务）或缺少本次所需可选包，先运行只读计划预览脚本（不传 `--apply` 绝不写入或安装）：
    ```text
    py -3 scripts/core/setup_dependencies.py
    py -3 scripts/core/setup_dependencies.py --mcp-dir "<MCP安装目录>" --optional pillow
    ```
-4. 向用户展示脚本输出的 `blockers`、`actions` 与目标安装目录，并提供两个选项等待授权：
+3. 向用户展示脚本输出的 `blockers`、`actions` 与目标安装目录，并提供两个选项等待授权：
    - **选项 1（推荐）：授权执行依赖安装**。获批后执行下方 `--apply` 命令自动完成克隆、依赖同步与复检，再按输出的宿主配置片段完成接入。
    - **选项 2：暂不安装 MCP，改走本机 ArcPy 直连**。仅在用户明确跳过且 `arcgis_pro_python_ready` 为真时继续，交付时如实注明未使用 MCP。
-5. 仅运行纯标准库离线脚本（如 `generate_basemap_lyrx.py`）时不阻断，顺带一句提示后续做本地制图时建议安装 MCP。
+4. 仅运行纯标准库离线脚本（如 `generate_basemap_lyrx.py`）时不阻断，顺带一句提示后续做本地制图时建议安装 MCP。
 
 ### 二、授权执行与失败恢复
 

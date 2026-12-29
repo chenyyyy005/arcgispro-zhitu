@@ -4,12 +4,22 @@ description: "ArcGIS Pro 空间分析与出版级制图工作流：数据盘点�
 license: GPL-3.0
 compatibility: "Windows + ArcGIS Pro 3.x（已实测 3.7，含 ArcPy Python 3.x）；执行本地 ArcGIS Pro 任务时优先引导安装并接入 arcgis-pro-bridge MCP（需 Python 3.11+ 与 uv），用户选择跳过时可零配置自动探测并降级直连本机 ArcPy（可选独立复查脚本 scripts/core/check_runtime.py 另需 Python mcp 包）。macOS/Linux 不支持本地 ArcPy，纯配置与底图 .lyrx 生成脚本支持 Python 3.10+。需要在线底图时依赖外网与对应服务 Key（优先读本机环境变量，不写入 Skill）。"
 metadata:
-  version: "1.1.0"
+  version: "1.2.0"
 ---
 
 # ArcGIS Pro 工作流与制图
 
 将空间分析与制图需求落成可复现的 ArcGIS Pro 副本工程与验收合格的成图，避免跳步出图、覆盖原稿、漏检图面缺陷和反复排查本机路径。
+
+## 启用时 MCP 检测
+
+每次启用本 Skill 后，在进入模式路由或读取业务文档前，先完成一次只读 MCP 检测：
+
+1. 检查当前宿主工具列表是否已挂载 `arcgis-pro-bridge` 工具（如 `health_check`、`inspect_project_context`、`execute_arcpy_code`），并静默运行 `scripts/core/check_mcp.py`（已挂载时加 `--host-mounted`）。
+2. 按输出的 `status` 立即分流（详细说明见 [运行与配置](references/runtime-and-config.md)）：
+   - `host_mounted_verify_required`：立即调用 `health_check(timeout_seconds=30)` 验证服务与 ArcPy 可用；通过后进入任务，失败则调用 `detect_arcgis_environment` 或 `doctor` 排查。
+   - `installed_not_mounted` / `configured_broken` / `repo_partial_needs_sync`：告知用户本机已存在 MCP 但未在客户端生效或配置失效，先按输出的片段完成接入、重启客户端或补跑 `uv sync`，不重复克隆。
+   - `not_installed`（需本地 ArcGIS Pro / ArcPy 的任务）：停住并进入步骤 2 的安装依赖环节；纯标准库离线脚本（如仅生成 `.lyrx` 底图或配置检查）顺带一句提示状态即可，不阻断。
 
 ## 模式路由
 
@@ -17,7 +27,7 @@ metadata:
 
 | 任务类型 | 必读参考 | 按需脚本/资源 |
 | --- | --- | --- |
-| 运行、安装依赖与环境自检 | [运行与配置](references/runtime-and-config.md) | `scripts/core/load_local_config.py`、`scripts/core/setup_dependencies.py` |
+| 运行、MCP 检测与安装依赖 | [运行与配置](references/runtime-and-config.md) | `scripts/core/check_mcp.py`、`scripts/core/load_local_config.py`、`scripts/core/setup_dependencies.py` |
 | 数据盘点、矢量/栅格/网络分析 | [分析工作流](references/analysis-workflows.md) | `references/cartography/arcpy-analysis-snippets.md` |
 | 正式专题图、课程作业、论文插图 | [制图规范与自检](references/cartographic-standards.md)、[图型与布局](references/cartography-guide.md) | `scripts/core/export_layout.py` |
 | 完整渲染器复制、`.stylx`、海报配色 | [符号与主题](references/symbology-and-themes.md) | `scripts/symbology/`、`scripts/poster_theme/` |
@@ -27,10 +37,10 @@ metadata:
 
 按顺序推进，纯数据分析任务在步骤 5 结束，不增加制图步骤：
 
-1. **环境自检与 MCP 探测**：静默运行 `scripts/core/load_local_config.py --check`，探测本机 ArcGIS Pro、ArcPy 与前置工具（`git`/`uv`/Python），并核对当前宿主是否已挂载 `arcgis-pro-bridge` MCP 工具。
+1. **环境自检与 MCP 复核**：承接上方「启用时 MCP 检测」的结果，确认本机 ArcGIS Pro/ArcPy 与执行通道就绪（如需单独核查本机配置与前置工具，可运行 `scripts/core/load_local_config.py --check`）。
 2. **安装依赖（按需触发的授权闸门）**：
-   - 已挂载 `arcgis-pro-bridge` 且不缺本次所需可选包：调用 `health_check` 核实连接与 ArcPy 可用后直接进入步骤 3。
-   - 未挂载 MCP（且任务需运行本地 ArcGIS Pro / ArcPy）或缺少本次必需的可选 Python 包（如区位图 DEM 图例缺 `Pillow`、独立复查缺 `mcp`）：读 [运行与配置](references/runtime-and-config.md)，先运行 `scripts/core/setup_dependencies.py` 生成只读安装计划并**在此停住等待用户选择与授权**。用户授权后以 `--apply` 执行安装与自动复检，并按输出的 JSON/TOML 片段配置宿主重启验收；用户明确跳过 MCP 且本机 ArcPy 可用时，再降级直连本机 ArcPy 继续。
+   - `arcgis-pro-bridge` 已通过 `health_check` 且不缺本次所需可选包：直接跳过本步进入步骤 3。
+   - 上述检测返回 `not_installed` / `repo_partial_needs_sync`（且任务需运行本地 ArcGIS Pro / ArcPy），或缺少本次必需的可选 Python 包（如区位图 DEM 图例缺 `Pillow`、独立复查缺 `mcp`）：读 [运行与配置](references/runtime-and-config.md)，先运行 `scripts/core/setup_dependencies.py` 生成只读安装计划并**在此停住等待用户选择与授权**。用户授权后以 `--apply` 执行安装与自动复检，并按输出的 JSON/TOML 片段配置宿主重启验收；用户明确跳过 MCP 且本机 ArcPy 可用时，再降级直连本机 ArcPy 继续。
    - 仅运行纯标准库离线脚本（如生成 `.lyrx` 底图文件或检查配置）：跳过本步，不阻断。
 3. **盘点事实与示范材料**：读取明确的 `.aprx`、图层/表、字段、CRS、数据范围与关键计数。用户给出示范文件或任务说明时先读取并对照，不凭文件名猜字段、年份或统计口径。
 4. **图目分析与开工确认（制图类必经闸门）**：进入制图前先列出拟出图清单（张数、主题、图型、坐标系、版式与输出位置），确认默认单图独立成图或按需采用学术多子图/指定模板。若用户未明确指令立即开始制图，在此停住等待确认后再动手；需要深度对齐时先逐项问清，用户说开始或由你决定即收敛。
