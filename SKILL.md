@@ -4,7 +4,7 @@ description: "ArcGIS Pro 空间分析与出版级制图工作流：数据盘点�
 license: GPL-3.0
 compatibility: "Windows + ArcGIS Pro 3.x（已实测 3.7，含 ArcPy Python 3.x）；执行本地 ArcGIS Pro 任务时优先引导安装并接入 arcgis-pro-bridge MCP（需 Python 3.11+ 与 uv），用户选择跳过时可零配置自动探测并降级直连本机 ArcPy（可选独立复查脚本 scripts/core/check_runtime.py 另需 Python mcp 包）。macOS/Linux 不支持本地 ArcPy，纯配置与底图 .lyrx 生成脚本支持 Python 3.10+。需要在线底图时依赖外网与对应服务 Key（优先读本机环境变量，不写入 Skill）。"
 metadata:
-  version: "1.2.0"
+  version: "1.3.0"
 ---
 
 # ArcGIS Pro 工作流与制图
@@ -27,11 +27,11 @@ metadata:
 
 | 任务类型 | 必读参考 | 按需脚本/资源 |
 | --- | --- | --- |
-| 运行、MCP 检测与安装依赖 | [运行与配置](references/runtime-and-config.md) | `scripts/core/check_mcp.py`、`scripts/core/load_local_config.py`、`scripts/core/setup_dependencies.py` |
-| 数据盘点、矢量/栅格/网络分析 | [分析工作流](references/analysis-workflows.md) | `references/cartography/arcpy-analysis-snippets.md` |
-| 正式专题图、课程作业、论文插图 | [制图规范与自检](references/cartographic-standards.md)、[图型与布局](references/cartography-guide.md) | `scripts/core/export_layout.py` |
-| 完整渲染器复制、`.stylx`、海报配色 | [符号与主题](references/symbology-and-themes.md) | `scripts/symbology/`、`scripts/poster_theme/` |
-| 区位图、地块折点图则、在线底图 | [专项地图与底图](references/special-maps.md) | `scripts/location/`、`scripts/vertex_export/`、`scripts/basemap/` |
+| 运行、MCP 检测与装依赖 | [运行与配置](references/runtime-and-config.md) | `scripts/core/check_mcp.py`、`setup_dependencies.py` |
+| 数据盘点与空间分析 | [分析工作流](references/analysis-workflows.md) | `references/cartography/arcpy-analysis-snippets.md` |
+| 专题图、作业与论文插图 | [制图规范与自检](references/cartographic-standards.md)、[图型与布局](references/cartography-guide.md) | `scripts/core/build_editorial_layout.py`、`export_layout.py` |
+| 符号、栅格分级与主题 | [符号与主题](references/symbology-and-themes.md) | `scripts/symbology/`、`scripts/poster_theme/` |
+| 区位图、折点图则与底图 | [专项地图与底图](references/special-maps.md) | `scripts/location/`、`scripts/vertex_export/`、`scripts/basemap/` |
 
 ## 核心工作流
 
@@ -43,11 +43,15 @@ metadata:
    - 上述检测返回 `not_installed` / `repo_partial_needs_sync`（且任务需运行本地 ArcGIS Pro / ArcPy），或缺少本次必需的可选 Python 包（如区位图 DEM 图例缺 `Pillow`、独立复查缺 `mcp`）：读 [运行与配置](references/runtime-and-config.md)，先运行 `scripts/core/setup_dependencies.py` 生成只读安装计划并**在此停住等待用户选择与授权**。用户授权后以 `--apply` 执行安装与自动复检，并按输出的 JSON/TOML 片段配置宿主重启验收；用户明确跳过 MCP 且本机 ArcPy 可用时，再降级直连本机 ArcPy 继续。
    - 仅运行纯标准库离线脚本（如生成 `.lyrx` 底图文件或检查配置）：跳过本步，不阻断。
 3. **盘点事实与示范材料**：读取明确的 `.aprx`、图层/表、字段、CRS、数据范围与关键计数。用户给出示范文件或任务说明时先读取并对照，不凭文件名猜字段、年份或统计口径。
-4. **图目分析与开工确认（制图类必经闸门）**：进入制图前先列出拟出图清单（张数、主题、图型、坐标系、版式与输出位置），确认默认单图独立成图或按需采用学术多子图/指定模板。若用户未明确指令立即开始制图，在此停住等待确认后再动手；需要深度对齐时先逐项问清，用户说开始或由你决定即收敛。
+4. **图目分析与开工确认（制图类必经闸门）**：进入制图前先列出拟出图清单（张数、主题、图型、坐标系、版式与输出位置），确认默认单图独立成图或按需采用学术多子图/指定模板。**若用户已明确指令“直接开始制图/不要停在确认”**，简要汇报清单后直接开工；否则在此停住等待确认。
 5. **副本保护与分析处理**：原始工程与原始数据默认只读。先 `saveACopy` 创建可写工程副本，关闭原引用再重新打开副本；需要改写字段或几何时先复制要素到工作 GDB。优先使用结构化空间工具，其余走显式工程路径的 ArcPy，不在后台使用 `CURRENT` 或 `activeView`。
-6. **符号、标注与布局装配**：按 [制图规范与自检](references/cartographic-standards.md) 配置配色、易读尺寸、参考比例尺、Maplex 标注、按需格网与指北针、整数图形比例尺及图例位置（涉中国国界须采用自然资源部最新标准底图）。优先复用已有 `.pagx` / `.stylx` 模板；复杂符号读 [符号与主题](references/symbology-and-themes.md)。
+6. **符号、标注与布局装配（优先调用脚手架）**：按 [制图规范与自检](references/cartographic-standards.md) 与 [图型与布局](references/cartography-guide.md) 选型配色（涉中国国界须采用自然资源部最新标准底图），避免从零手写大段 CIM V3：
+   - 空间前处理（CSV 经纬度转点投影与拆层、密集路网按 SQL 提纯、DEM 投影生山影）用 `scripts/core/prep_layers.py`（`csv-points` / `extract` / `hillshade`），减少胶水代码。
+   - 矢量符号（含面/线双层外框与道路符号图层连贯绘制）、图层顺序与跨坐标系自动投影用 `scripts/symbology/vector_symbols.py`，栅格分级/拉伸与改名用 `scripts/symbology/classify_raster.py`（`--mode classify|stretch`、`--rename`）。
+   - 版面装配用 `scripts/core/build_editorial_layout.py`（**论文/遥感实验**选 `journal_a4_landscape` 或 `journal_bottom_legend` 配经纬网；**规划汇报/展示**选 `sidebar_a4_landscape` 或 `a4_portrait`），支持 `--overwrite-layout` 迭代重建、`--label-where` SQL 过滤标注、`--accent-color` 同系列换色与 `--work-gdb` 隔离。
+   - 活比例尺精修用 `scripts/core/setup_scalebar.py`，图例去噪、同行对齐与连续色带保护用 `scripts/core/clean_legend.py`（自动保留 `vector_symbols.py` 写入的中文标签）；手写 CIM 前先读 [Pro CIM 铁律](references/cartography/pro-cim-gotchas.md)。
 7. **最小验收草图与过程留痕**：先导出低分辨率草图（推荐 100–150 dpi，排查溢出可加 `--allow-overflow`）并内嵌查看（禁止启动桌面 GUI 键鼠接管工具），保存过程截图留痕。只修草图暴露的问题，避免草图阶段反复输出大图。
-8. **硬红线预检与终稿导出**：运行 `scripts/core/export_layout.py --preflight-only` 检查断链、文本溢出与必备元素，再对照 [制图规范与自检](references/cartographic-standards.md) 的硬性红线与适配项逐条核验。硬红线任一项不通过不交付终稿，修复复检后按交付用途导出（屏显/汇报 150–300 dpi，印刷/投稿 300–600 dpi 或矢量 PDF），并从交付目录复开工程核查可迁移性。
+8. **硬红线预检与终稿导出**：运行 `scripts/core/export_layout.py --preflight-only --strict-carto` 检查断链、文本溢出、比例尺整刻度/单位、图例噪声/错位与元素碰撞，再对照 [制图规范与自检](references/cartographic-standards.md) 逐条核验。硬红线任一项不通过不交付终稿，修复复检后按交付用途导出（屏显/汇报 150–300 dpi，印刷/投稿 300–600 dpi 或矢量 PDF），并从交付目录复开工程核查可迁移性。
 
 ## 关键边界
 

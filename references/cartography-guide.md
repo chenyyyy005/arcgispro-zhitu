@@ -25,6 +25,22 @@
 | 时空演变、区域分幅或线性廊道分幅 | 统一范围与断点的系列图、格网地图系列或带状地图索引 | S10 |
 | 少量重点目标解释 | 选择性标注或限量引注 | S11 |
 
+## 版式风格与脚本选型（避免千图一面）
+
+不要把所有成图套进同一种风格，先按交付用途和研究区长宽比选择 `scripts/core/build_editorial_layout.py --preset` 或专项脚本：
+
+| 交付场景与图幅特征 | 推荐预设 / 入口 | 视觉特征 |
+| --- | --- | --- |
+| 论文插图、遥感实验、科研报告（常规比例） | `journal_a4_landscape` | 纯白纸面、顶居中黑体标题、经典度分秒经纬网刻度、框内白衬活比例尺与指北针、右侧独立图例 |
+| 学术图且研究区东西扁长、图例项偏多 | `journal_bottom_legend` | 纯白纸面、上方宽幅主图带经纬网、下方 3 栏横向图例条 |
+| 规划汇报、区域综合专题、展示简报 | `sidebar_a4_landscape` | 暖米白纸底、左侧满幅主图（可选 `--outer-mask` 柔雾逆掩膜）、右侧细框信息栏统一收拢标题/图例/比例尺/落款 |
+| 南北狭长研究区、竖屏汇报或报告插页 | `a4_portrait` | 暖米白纸底竖版、顶部主图 + 底部紧凑信息栏 |
+| 多框层级区位联图 / 折点图则 / 城市海报 | `scripts/location/`、`vertex_export/`、`poster_theme/` | 按专项工作流独立装配 |
+
+- 高频空间前处理（CSV 转点投影与按属性拆层、2 万+ 密集路网按 SQL 提纯、DEM 投影与山体阴影生成）优先调用 `scripts/core/prep_layers.py`（子命令 `csv-points` / `extract` / `hillshade`），自动写入项目内安全 `work.gdb` 并回显精确计数。
+- 矢量图层批量配色、空心描边、面/线双层外框（`--casing`，线要素自动开启 `CIMSymbolLayerDrawing` 消除短线段接头珠串感）、图层叠置顺序和跨坐标系自动投影统一走 `scripts/symbology/vector_symbols.py`；栅格支持离散分级与连续拉伸两种模式（`scripts/symbology/classify_raster.py --mode classify|stretch`，内置 8 套地形/发散/风险色带、`--rename` 直接写图例中文标题、`--nodata-color` 与叠山影透明度 `--transparency`），尽量不手写整段 CIM V3。
+- 草图迭代重建版面直接给 `build_editorial_layout.py` 加 `--overwrite-layout`；可用 `--margin-ratio` 微调自动比例尺留白、`--label-where` 按 SQL 筛选标注（不挖面洞）、`--accent-color` 在同系列多图间切换主题强调色（保持画布与主图框完全对齐）。
+
 ## 视觉层级与执行提醒
 
 - 专题主体层占据最高视觉对比度并靠近页面视觉中心（略高于几何中心）；行政边界、底图与背景上下文降低饱和度和线宽，必要时以晕渲、阴影或羽化增强图底分离。

@@ -90,8 +90,7 @@ print("[OK] 比例符号渲染器已设置，字段: votes")
 ```
 
 > **注意**：`CIMProportionalRenderer` 的确切属性名可能因 Pro 版本略有差异。
-> 设置前用 `arcpy_help` 工具查询渲染器 schema，或先用 `getDefinition` 查看已有比例符号图层的
-> renderer 结构作为参考。
+> 设置前可用 Python `dir(cim_obj)` 或先用 `getDefinition("V3")` 查看已有同类图层的 renderer 结构作为参考。
 
 ---
 
@@ -124,6 +123,39 @@ for attr in ['breaks', 'groups', 'field', 'fields', 'classBreakType',
 
 ---
 
+## 布局、比例尺、图例与栅格 CIM V3 实测铁律（ArcGIS Pro 3.x）
+
+以下均经 ArcGIS Pro 3.7 实测验证；日常优先直接调用配套脚手架脚本，手写 CIM 时务必遵守：
+
+1. **活比例尺 `units` 与 `labelFrequency` 铁律**（直接用 `scripts/core/setup_scalebar.py`）：
+   - 公里：`sbcim.units = {"uwkid": 9036}`、`sbcim.unitLabel = "km"`（或 `"公里"`）；米：`{"uwkid": 9001}`、`"m"`（或 `"米"`）。
+   - 严禁赋字符串（如 `"esriKilometers"`）或纯整数 `9036`，否则静默清空导致刻度错乱；`labelFrequency` 必须写 `"Divisions"`，写 `"DivisionsOnly"` 会被静默置 `None` 导致全部刻度数字消失、单位掉行。
+   - 同时设 `fittingStrategy = "AdjustFrame"` 防止刻度值被拉成小数，并在 `setDefinition` 后读回验证 `units`、`labelFrequency` 与 `barWidth`。
+   - 中文版 Pro 内置样式名为中文（如 `公制双重黑白相间比例尺 1`、`公制比例线 1`），筛选 `listStyleItems("ArcGIS 2D", "SCALE_BAR")` 须同时兼容中英文关键字。
+2. **图例单符号对齐、连续色带保护、排序与噪声层彻底移除**（直接用 `scripts/core/clean_legend.py`）：
+   - 单符号图层（`CIMSimpleRenderer`）若 `showLayerName = True` 且 `showLabels = False`，会出现“文字在上、图标在下”的纵排错位。正确做法：写 `renderer.label = 中文展示名`，再把 `CIMHorizontalLegendItem` 设为 `showLayerName = False, showHeading = False, showLabels = True`（`clean_legend.py` 会保留 `vector_symbols.py` 已写入的干净自定义标签）。
+   - **连续拉伸栅格（`CIMRasterStretchColorizer`）图例项严禁设非零 `patchWidth` / `patchHeight`**，必须保持 `patchWidth = 0, patchHeight = 0, scaleToPatch = False`，否则色带条彻底不绘制。
+   - 剔除山体阴影、蒙版、底图等辅助层或重排图例项时，必须关闭 `lcim.autoAdd = False` 以及 `leg_el.syncNewLayer = False`、`syncLayerOrder = False`、`syncLayerVisibility = False`，再用原生 `leg_el.removeItem(item)` / `leg_el.moveItem(ref, item, 'BEFORE')` 固化，防止重开 `.aprx` 后复活或顺序还原。
+   - 修改 `it.labelSymbol` 时必须在 `.symbol` 上就地改属性或赋完整的 `CIMSymbolReference`，直接赋裸 `CIMTextSymbol` 会静默退回 SimSun 10 pt。
+3. **栅格分级、连续拉伸与多波段 RGB 渲染铁律**（直接用 `scripts/symbology/classify_raster.py`）：
+   - 离散分级：栅格图层没有 `Symbology.renderer`，必须用 `CIMRasterClassifyColorizer` + `CIMRasterClassBreak`（用 `CIMColorClassBreak` 会被静默丢弃），写完读回验证 `len(readback.colorizer.classBreaks)`。
+   - 连续拉伸（`--mode stretch`）：`CIMRasterStretchColorizer.stretchType` 必须写 `'MinimumMaximum'`（写 `'MinMax'` 会被静默置 `None` 导致整图发白、色带消失），配合 `useCustomStretchMinMax = True`、`customStretchMin/Max`、`useAdvancedLabeling = True` 与至少 3 个 `CIMRasterStretchClass` 刻度；用 `noDataColor`（如暖灰 `#ECE9E3`）把区内云/缺测与白纸底分开；DEM 叠山体阴影时把 DEM 放上层设约 20% 透明，山体阴影放底层不透明并在图例中隐藏。
+   - 多波段影像 RGB（`CIMRasterRGBColorizer`）：避免偏色时显式设 `stretchType = 'None'`、`useGamma = False`、`statsType = 'GlobalStats'`、`stretchClasses = []`。
+4. **符号图层顺序、面双层外框、字体与指北针防重影**（直接用 `scripts/symbology/vector_symbols.py`）：
+   - `symbolLayers[0]` 在**最顶层**；双层套线道路/铁轨必须按 `[顶部主色或白短虚线, 底层外描边]` 排序，写反会被描边盖死；多段 OSM 道路加双层套线时须启用图层级 `CIMSymbolLayerDrawing`（`useSymbolLayerDrawing = True`，按 `[inner_core, outer_casing]` 合并绘制，由 `vector_symbols.py` 自动开启），否则短线段接头会出现红白串珠断点。
+   - 面要素只描边时须用只含 `CIMSolidStroke` 的 `CIMPolygonSymbol`（给面图层赋 `CIMLineSymbol` 会退化成默认灰面）；影像底图上的行政界或局部放大框可用双层描边（`--casing`：`[内主线, 外衬描边]`）；多面叠加栅格时 `fill_alpha` 压在 `12–32%` 并配清晰描边。
+   - `CIMTextSymbol.symbol` 与 `haloSymbol` 须直接赋 `CIMPolygonSymbol`，不要多套一层 `CIMSymbolReference`；`SimHei` 缺 `−`/`²` 等字符易变方块 `□`，正文与数值推荐 `Microsoft YaHei` 配 `Arial`。
+   - 部分内置 `NORTH_ARROW` 样式含多层 `CIMCharacterMarker` 在 `(0,0)` 叠加导致重影且不响应外层 `.color`，需错开 `offsetY`（如 `+14/-8`）并对内层 `symbol.symbolLayers[0].color` 改色（`build_editorial_layout.py` 已内置处理）。
+5. **Maplex 标注过滤、经典经纬网、锚点与安全工作 GDB**：
+   - Maplex 引擎靠 `mcim.generalPlacementProperties = CreateCIMObjectFromClassName("CIMMaplexGeneralPlacementProperties", "V3")` 启用（不是 `labelEngine`）；筛选部分要素标注用 `CIMLabelClass.whereClause`（`build_editorial_layout.py --label-where`），**严禁用 `layer.definitionQuery`**（会把面图层未命中区域挖出灰洞）。
+   - 纯代码创建学术 `CIMGraticule` 时，设 `CIMGridEndpoint.drawLabelsParallel = False`、`position = 2` 并把 `EastWest` 纬度标注 `angle = 90.0`，保留完整浮点间隔（不四舍五入截断 `20/60`）避免 `116°19'59"` 误差（直接用 `build_editorial_layout.py --graticule auto`）。
+   - 文本 `setAnchor('TOP_LEFT_CORNER')` / `'TOP_RIGHT_CORNER'` 必须大写下划线；`MapSurround`（比例尺/指北针/图例）的 `.anchor` 在 Python 包装层只读（比例尺默认左下锚点、指北针默认中心锚点）；锁死地图范围比例时优先 `camera.setExtent` 后显式写 `camera.scale`。
+   - 从 Pro 安装目录复制 `Blank.aprx` 后：`defaultGeodatabase` 常指向安装目录 `Blank.gdb`（用 `--work-gdb` 或 `ensure_safe_work_gdb` 切回工程同目录 `work.gdb`），且常残留 `Topographic` 底图层；遍历移除图层前先缓存 `nm = lyr.name` 再调用 `m.removeLayer(lyr)`，移除后再读 `.name` 会报 `AttributeError`。
+   - `m.addDataFromPath` 默认按点 > 线 > 面 > 栅格排序，跨几何调层序显式调用 `m.moveLayer` 或 `vector_symbols.py --apply-order`。
+6. **常用元素创建方法归属与签名（避免盲试）**：
+   - 挂在 `ArcGISProject` 上：`aprx.createLayout(w, h, units, name)`、`aprx.createTextElement(container, geometry, text_type, text, ...)`、`aprx.createGraphicElement(container, geometry, ...)`
+   - 挂在 `Layout` 上：`lyt.createMapFrame(geometry, map, name)`、`lyt.createMapSurroundElement(geometry, mapsurround_type, mapframe, style_item, name)`
+
 ## 常见陷阱速查
 
 | 现象 | 原因 | 解决 |
@@ -132,13 +164,22 @@ for attr in ['breaks', 'groups', 'field', 'fields', 'classBreakType',
 | 渲染器改了但地图不变 | 改了 `layer.symbology.*` 属性 | 走 `getDefinition/setDefinition` |
 | `copy` 后引用丢失 | 没用 deepcopy | CIM 对象必须 `copy.deepcopy` |
 | `lyr.symbology = sym` 报 NameError | Pro 3.4 已知 | 改用 getDefinition/setDefinition |
-| 分级后所有要素同色 | 分类字段值类型不匹配 | 确认字段是数值型；分级后 `zoom_to_layer` 确认 |
+| 比例尺出现怪小数、单位变空或无刻度数字 | `units` 赋错、`labelFrequency='DivisionsOnly'` 或未设 `AdjustFrame` | 用 `setup_scalebar.py`（`units={'uwkid': 9036}` + `labelFrequency='Divisions'` + `AdjustFrame`） |
+| 图例文字在上图标在下 | 单符号 `showLayerName=True` 且 `showLabels=False` | 用 `clean_legend.py`（写 `renderer.label` 并关 `showLayerName`） |
+| 连续栅格图例色带条消失 | 给拉伸栅格图例项设了非零 `patchWidth`/`patchHeight` | 保持 `patchWidth=0, patchHeight=0, scaleToPatch=False`（`clean_legend.py` 自动处理） |
+| 连续栅格整幅变成单一浅色 | `stretchType='MinMax'` 非法被静默置 `None` | 改为 `'MinimumMaximum'` + `useAdvancedLabeling=True` + ≥3 个 `stretchClasses`（用 `classify_raster.py --mode stretch`） |
+| 重开工程后被删图例项复活或顺序还原 | `syncNewLayer` / `syncLayerOrder` / `autoAdd` 为 `True` | 全关三个 sync 标志与 `autoAdd`，再用 `removeItem` / `moveItem` |
+| 图例文字退回 SimSun 10 pt | 给 `it.labelSymbol` 赋了裸 `CIMTextSymbol` | 就地改 `labelSymbol.symbol` 或赋完整 `CIMSymbolReference` |
+| 栅格分级读回 0 级 | 用了 `CIMColorClassBreak` | 用 `classify_raster.py`（`CIMRasterClassBreak` + 读回校验） |
+| 筛选标注后面图层出现灰洞 | 用 `layer.definitionQuery` 过滤标注 | 改用 `CIMLabelClass.whereClause`（`build_editorial_layout.py --label-where`） |
+| 双层道路只见外描边 | `symbolLayers` 顺序写反 | `index 0` 在最顶层，按 `[主色, 描边]` 排序 |
+| 面边界变成整片灰面 | 给面图层赋了 `CIMLineSymbol` | 改用 `vector_symbols.py` 或只含 `CIMSolidStroke` 的 `CIMPolygonSymbol` |
+| 负号 `−` 或 `²` 显示为方块 `□` | 使用 `SimHei` 缺字形 | 正文改用 `Microsoft YaHei`，数字与符号配 `Arial` |
+| 逆掩膜/投影写进 Pro 安装目录 | 模板 `defaultGeodatabase` 指向 `Blank.gdb` | 显式传 `--work-gdb` 或自动建工程内 `work.gdb` |
 | `arcpy.sa` 报 ERROR 000824 | 没检出 Spatial Analyst | 开头加 `arcpy.CheckOutExtension("Spatial")` |
-
----
 
 ## 深入资源
 
 - **完整 CIM 符号代码模板**（dict_to_cim、DLTB 三调配色案例、stylx 读取）：
   见 `references/symbology/cim-symbol-patterns.md` 与 `references/symbology-and-themes.md`
-- 用 `arcpy_help` 工具查询任意 GP 工具/渲染器的参数 schema
+- 排查未知 CIM 属性时，直接在目标图层/元素上执行 `getDefinition("V3")` 并用 `dir(obj)` 读取真实字段。

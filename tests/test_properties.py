@@ -1936,5 +1936,741 @@ class TestCheckMcpProperties(unittest.TestCase):
         self.assertIn("health_check", skill_text)
 
 
+class TestCartographyScaffoldsProperties(unittest.TestCase):
+    """Property 10: setup_scalebar, clean_legend, classify_raster, build_editorial_layout, and strict-carto preflight."""
+
+    def test_setup_scalebar_nice_units_and_ratio_fuzz(self):
+        rng = random.Random(SEED + 1001)
+        mod = _load_module("prop_setup_scalebar", SCRIPTS_DIR / "core" / "setup_scalebar.py")
+
+        # Verify concrete realistic cases first
+        r450k = mod.compute_nice_scalebar(179.0, 450000.0, divisions=4, unit="auto", label_lang="en")
+        self.assertEqual(r450k["unit"], "km")
+        self.assertEqual(r450k["uwkid"], 9036)
+        self.assertEqual(r450k["unit_label"], "km")
+        self.assertEqual(r450k["division"], 5.0)
+        self.assertAlmostEqual(r450k["expected_bar_mm"], 44.44, places=1)
+
+        r10k_zh = mod.compute_nice_scalebar(180.0, 10000.0, divisions=4, unit="auto", label_lang="zh")
+        self.assertEqual(r10k_zh["unit"], "m")
+        self.assertEqual(r10k_zh["uwkid"], 9001)
+        self.assertEqual(r10k_zh["unit_label"], "米")
+        self.assertTrue(mod.is_nice_division(r10k_zh["division"]))
+
+        # Fuzz 80 scales across 1:500 .. 1:50,000,000
+        for _ in range(80):
+            fw = rng.uniform(80.0, 320.0)
+            sc = 10.0 ** rng.uniform(2.7, 7.7)
+            divs = rng.choice([2, 3, 4, 5])
+            lang = rng.choice(["en", "zh"])
+            spec = mod.compute_nice_scalebar(fw, sc, divisions=divs, unit="auto", label_lang=lang)
+            self.assertTrue(mod.is_nice_division(spec["division"]), f"Non-nice division: {spec}")
+            self.assertIn(spec["uwkid"], (9001, 9036))
+            self.assertGreater(spec["frame_ratio"], 0.08)
+            self.assertLess(spec["frame_ratio"], 0.48)
+
+        # Bad divisions rejected by is_nice_division
+        for bad in (0.0, -5.0, 1.37, 3.18, 7.42, math.nan, math.inf):
+            self.assertFalse(mod.is_nice_division(bad))
+
+    def test_clean_legend_noise_filter_and_decimal_cleanup(self):
+        mod = _load_module("prop_clean_legend", SCRIPTS_DIR / "core" / "clean_legend.py")
+
+        for noise in ("山体阴影", "Hillshade_30m", "区外淡化蒙版", "outer_mask", "Esri World Imagery", "天地图底图"):
+            self.assertTrue(mod.is_noise_layer_name(noise), f"Missed noise layer: {noise}")
+        for keep in ("城乡建设用地", "高速公路", "高程（m）", "主要水系", "村庄聚落"):
+            self.assertFalse(mod.is_noise_layer_name(keep), f"False positive noise: {keep}")
+
+        self.assertEqual(mod.sanitize_display_name("乡镇界限.shp"), "乡镇界限")
+        self.assertEqual(mod.sanitize_display_name("DLTB_clip.shp", {"DLTB_clip.shp": "土地利用现状"}), "土地利用现状")
+
+        self.assertEqual(mod.clean_raw_range_label("0.000000 - 123.456789"), "0–123")
+        self.assertEqual(mod.clean_raw_range_label("63.000000 - 200.000000"), "63–200")
+        self.assertEqual(mod.clean_raw_range_label("0.120000 - 0.850000"), "0.12–0.85")
+        self.assertEqual(mod.clean_raw_range_label("非数值标签"), "非数值标签")
+
+        # Verify polish_legend_on_layout disables autoAdd & syncNewLayer so removed noise items never resurrect on reopen
+        class CIMSimpleRenderer:
+            def __init__(self):
+                self.label = ""
+
+        class _FakeLyr:
+            def __init__(self, name, visible=True):
+                self.name = name
+                self.visible = visible
+                self.isGroupLayer = False
+                self._def = types.SimpleNamespace(renderer=CIMSimpleRenderer(), colorizer=None)
+
+            def getDefinition(self, _v):
+                return self._def
+
+            def setDefinition(self, d):
+                self._def = d
+
+        class _FakeLegend:
+            def __init__(self):
+                self.name = "MapLegend"
+                self.syncNewLayer = True
+                self.elementPositionX = 207.0
+                self.elementPositionY = 159.0
+                self.elementWidth = 45.0
+                self.elementHeight = 80.0
+                self.items = [
+                    types.SimpleNamespace(name="高速公路"),
+                    types.SimpleNamespace(name="山体阴影"),
+                    types.SimpleNamespace(name="区外淡化蒙版"),
+                ]
+                self.removed: list[str] = []
+                self._cim = types.SimpleNamespace(
+                    autoAdd=True,
+                    showTitle=True,
+                    title="Legend",
+                    graphicFrame=types.SimpleNamespace(backgroundSymbol=None, borderSymbol=None),
+                    items=[
+                        types.SimpleNamespace(name="高速公路", showLayerName=True, showHeading=True, showLabels=False),
+                        types.SimpleNamespace(name="山体阴影", showLayerName=True, showHeading=True, showLabels=False),
+                        types.SimpleNamespace(name="区外淡化蒙版", showLayerName=True, showHeading=True, showLabels=False),
+                    ],
+                )
+
+            def removeItem(self, it):
+                self.removed.append(it.name)
+                self.items = [x for x in self.items if x.name != it.name]
+
+            def getDefinition(self, _v):
+                return self._cim
+
+            def setDefinition(self, c):
+                self._cim = c
+
+        fake_leg = _FakeLegend()
+        fake_map = types.SimpleNamespace(
+            listLayers=lambda: [_FakeLyr("高速公路"), _FakeLyr("山体阴影"), _FakeLyr("区外淡化蒙版")]
+        )
+        fake_mf = types.SimpleNamespace(name="MainMapFrame", map=fake_map)
+        fake_lyt = types.SimpleNamespace(
+            listElements=lambda kind: [fake_leg] if kind == "LEGEND_ELEMENT" else []
+        )
+
+        with mock.patch.object(mod, "arcpy", object()), \
+             mock.patch.object(mod, "cim", object()), \
+             mock.patch.object(mod, "_text_sym", return_value="T"), \
+             mock.patch.object(mod, "_poly_ref", return_value="P"), \
+             mock.patch.object(mod, "_line_ref", return_value="L"):
+            res = mod.polish_legend_on_layout(None, fake_lyt, fake_mf)
+
+        self.assertFalse(fake_leg.syncNewLayer)
+        self.assertFalse(fake_leg._cim.autoAdd)
+        self.assertFalse(res["sync_new_layer"])
+        self.assertFalse(res["auto_add"])
+        self.assertEqual([it["name"] for it in res["kept_items"]], ["高速公路"])
+        self.assertFalse(res["kept_items"][0]["showLayerName"])
+        self.assertTrue(res["kept_items"][0]["showLabels"])
+        self.assertEqual(set(fake_leg.removed), {"山体阴影", "区外淡化蒙版"})
+
+    def test_classify_raster_palettes_resampling_and_nice_breaks(self):
+        rng = random.Random(SEED + 1002)
+        mod = _load_module("prop_classify_raster", SCRIPTS_DIR / "symbology" / "classify_raster.py")
+
+        for pname in mod.PALETTES:
+            for k in (2, 5, 7, 10, 15):
+                cols = mod.sample_palette(pname, k)
+                self.assertEqual(len(cols), k)
+                for rgb in cols:
+                    self.assertEqual(len(rgb), 3)
+                    self.assertTrue(all(0 <= c <= 255 for c in rgb))
+
+        # Custom hex interpolation & invalid hex rejection
+        custom = mod.sample_palette("imhof_topo", 5, custom_hexes=["#112233", "#aabbcc"])
+        self.assertEqual(custom[0], (0x11, 0x22, 0x33))
+        self.assertEqual(custom[-1], (0xAA, 0xBB, 0xCC))
+        with self.assertRaises(ValueError):
+            mod.parse_hex_color("not-hex")
+
+        # Fuzz 40 elevation/value ranges -> strictly ascending uppers ending at zmax & clean labels
+        for _ in range(40):
+            zmin = rng.uniform(-150.0, 500.0)
+            zmax = zmin + rng.uniform(1.5, 4500.0)
+            k = rng.randint(3, 9)
+            uppers = mod.compute_nice_breaks(zmin, zmax, k)
+            self.assertEqual(len(uppers), k)
+            self.assertAlmostEqual(uppers[-1], zmax, places=5)
+            for i in range(len(uppers) - 1):
+                self.assertLess(uppers[i], uppers[i + 1])
+            specs = mod.build_break_specs(zmin, zmax, uppers, mod.sample_palette("imhof_topo", k))
+            for sp in specs:
+                self.assertNotRegex(sp["label"], r"\d+\.\d{4,}")
+
+    def test_build_editorial_layout_nice_scale_and_title_wrap(self):
+        rng = random.Random(SEED + 1003)
+        mod = _load_module("prop_editorial_layout", SCRIPTS_DIR / "core" / "build_editorial_layout.py")
+
+        # 69km x 76.58km in 179mm x 188mm with 8% margin -> clean integer scale >= raw
+        sc = mod.compute_nice_map_scale(69000.0, 76580.0, 179.0, 188.0, margin_ratio=0.08)
+        self.assertIn(sc, (450000, 500000))
+
+        for _ in range(40):
+            ew = rng.uniform(500.0, 800000.0)
+            eh = rng.uniform(500.0, 800000.0)
+            fw = rng.uniform(120.0, 260.0)
+            fh = rng.uniform(120.0, 260.0)
+            val = mod.compute_nice_map_scale(ew, eh, fw, fh, margin_ratio=0.08)
+            self.assertGreater(val, 0)
+            # Fits inside map frame with small tolerance
+            self.assertLessEqual((ew / val) * 1000.0, fw)
+            self.assertLessEqual((eh / val) * 1000.0, fh)
+
+        wrapped = mod.wrap_title("研究区地形、交通与聚落综合分布图", max_chars_per_line=10)
+        self.assertIn("\n", wrapped)
+        self.assertEqual(mod.wrap_title("短标题", max_chars_per_line=10), "短标题")
+
+    def test_export_layout_scaleline_and_strict_carto_checks(self):
+        mod = _load_module("prop_export_layout_carto", SCRIPTS_DIR / "core" / "export_layout.py")
+
+        class _CIMScaleLine:
+            def __init__(self, unit_label, division, units):
+                self.unitLabel = unit_label
+                self.division = division
+                self.units = units
+                self.anchor = "BottomLeftCorner"
+
+        class CIMSimpleRenderer:
+            pass
+
+        class _FakeLayer:
+            def __init__(self, name):
+                self.name = name
+                self.isBroken = False
+
+            def getDefinition(self, _v):
+                return types.SimpleNamespace(renderer=CIMSimpleRenderer(), colorizer=None)
+
+        def _make_layout(bad_mode: bool):
+            lyr = _FakeLayer("DLTB_clip.shp" if bad_mode else "城乡建设用地")
+            fmap = types.SimpleNamespace(name="Map1", listLayers=lambda: [lyr], listTables=lambda: [])
+            frame = types.SimpleNamespace(
+                name="MF1",
+                map=fmap,
+                camera=types.SimpleNamespace(scale=450000.0),
+                getDefinition=lambda _v: types.SimpleNamespace(grids=[]),
+            )
+            title_txt = types.SimpleNamespace(name="Title", text="研究区综合图", isOverflowing=False)
+            sb_cim = _CIMScaleLine("Kilometers" if bad_mode else "km", 1.37 if bad_mode else 5.0, "" if bad_mode else {"uwkid": 9036})
+            sb_el = types.SimpleNamespace(
+                name="SB_Generic",  # Does NOT contain 'scale' -> tests CIMScaleLine class detection!
+                elementPositionX=207.0,
+                elementPositionY=32.0,
+                elementWidth=48.0,
+                elementHeight=6.0,
+                getDefinition=lambda _v: sb_cim,
+            )
+            leg_item = types.SimpleNamespace(
+                name=lyr.name,
+                showLayerName=bad_mode,
+                showLabels=not bad_mode,
+            )
+            leg_cim = types.SimpleNamespace(
+                title="Legend" if bad_mode else "图例",
+                showTitle=True,
+                anchor="TopLeftCorner",
+                items=[leg_item] + ([types.SimpleNamespace(name="山体阴影", showLayerName=True, showLabels=True)] if bad_mode else []),
+            )
+            leg_el = types.SimpleNamespace(
+                name="MapLegend",
+                elementPositionX=207.0,
+                # In clean mode TopLeftCorner y=159, h=92 -> box y in [67..159] (NOT out of 210mm page!)
+                # In bad mode y=35, h=10 -> box y in [25..35] overlaps scalebar [32..38]
+                elementPositionY=35.0 if bad_mode else 159.0,
+                elementWidth=44.0,
+                elementHeight=10.0 if bad_mode else 92.0,
+                getDefinition=lambda _v: leg_cim,
+            )
+            return types.SimpleNamespace(
+                name="L1",
+                pageWidth=297.0,
+                pageHeight=210.0,
+                pageUnits="MILLIMETER",
+                listElements=lambda k: (
+                    [frame] if k == "MAPFRAME_ELEMENT"
+                    else [title_txt] if k == "TEXT_ELEMENT"
+                    else [leg_el] if k == "LEGEND_ELEMENT"
+                    else [sb_el] if k == "MAPSURROUND_ELEMENT"
+                    else []
+                ),
+            )
+
+        # Clean layout: CIMScaleLine detected as scale_bar, TopLeftCorner legend NOT flagged as out-of-bounds, 0 issues
+        clean_pf = mod._collect_layout_preflight(_make_layout(bad_mode=False))
+        self.assertEqual(len(clean_pf["scale_bars"]), 1)
+        self.assertEqual(clean_pf["scale_bars"][0]["type"], "_CIMScaleLine")
+        self.assertEqual(clean_pf["carto_issues"], [])
+
+        # Bad layout: catches verbose unit, non-nice division, empty units, 'Legend', noise layer, tech name, stacked item, overlap
+        bad_pf = mod._collect_layout_preflight(_make_layout(bad_mode=True))
+        joined = "\n".join(bad_pf["carto_issues"])
+        for needle in ("Kilometers", "非整齐数", "units 为空", "'Legend'", "山体阴影", "DLTB_clip.shp", "文字在上", "发生重叠"):
+            self.assertIn(needle, joined, f"Missing expected carto issue {needle!r} in:\n{joined}")
+
+    def test_vector_symbols_normalization_safe_gdb_and_fc_names(self):
+        mod = _load_module("prop_vector_symbols", SCRIPTS_DIR / "symbology" / "vector_symbols.py")
+
+        # Unsafe Pro install-dir / Blank.gdb paths are blocked
+        for unsafe in (
+            None,
+            "",
+            r"E:\arcgispro 3.7\Resources\ArcToolBox\Services\routingservices\data\Blank.gdb",
+            r"C:\Program Files\ArcGIS\Pro\Resources\foo.gdb",
+        ):
+            self.assertTrue(mod.is_unsafe_default_gdb(unsafe), f"Failed to block unsafe gdb: {unsafe!r}")
+
+        safe_gdb = Path(tempfile.gettempdir()) / "my_map_proj" / "work.gdb"
+        self.assertFalse(mod.is_unsafe_default_gdb(safe_gdb))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            aprx_p = Path(tmp) / "study.aprx"
+            # Unsafe defaultGeodatabase falls back to project-local work.gdb
+            resolved = mod.resolve_safe_work_gdb_path(
+                aprx_p,
+                aprx_default_gdb=r"E:\arcgispro 3.7\Resources\ArcToolBox\Services\routingservices\data\Blank.gdb",
+            )
+            self.assertEqual(resolved, aprx_p.parent.resolve() / "work.gdb")
+            with self.assertRaises(ValueError):
+                mod.resolve_safe_work_gdb_path(
+                    aprx_p,
+                    explicit_gdb=r"E:\arcgispro 3.7\Resources\ArcToolBox\Services\routingservices\data\Blank.gdb",
+                )
+
+        # Normalization of polygon / cased line / railway / point specs + invalid rejection
+        poly = mod.normalize_layer_spec(
+            {"name": "地质灾害", "kind": "polygon", "fill": "#C44536", "fill_alpha": 14, "stroke": "#8B2620", "stroke_width": 0.75}
+        )
+        self.assertEqual(poly["fill_rgb"], (0xC4, 0x45, 0x36))
+        self.assertEqual(poly["fill_alpha"], 14.0)
+        self.assertEqual(poly["label"], "地质灾害")
+
+        road = mod.normalize_layer_spec(
+            {"name": "高速公路", "kind": "line", "stroke": "#B84A39", "stroke_width": 1.6, "casing": "#FFFFFF", "casing_width": 1.2}
+        )
+        self.assertGreater(road["casing_width"], road["stroke_width"])
+
+        pt = mod.normalize_layer_spec(
+            {"name": "地面沉降中心", "kind": "point", "shape": "diamond", "fill": "#223344", "size": 6.0}
+        )
+        self.assertEqual(pt["shape"], "diamond")
+
+        for bad_spec in (
+            {"name": ""},
+            {"name": "x", "kind": "raster"},
+            {"name": "x", "fill": "badhex"},
+            {"name": "x", "fill_alpha": 120},
+            {"name": "x", "shape": "hexagon"},
+            {"name": "x", "dash": "0,-2"},
+        ):
+            with self.assertRaises(ValueError):
+                mod.normalize_layer_spec(bad_spec)
+
+        # Chinese/special layer names produce distinct legal FileGDB names
+        fc_a = mod.safe_gdb_fc_name("南水北调&引黄")
+        fc_b = mod.safe_gdb_fc_name("推测大断裂")
+        self.assertRegex(fc_a, r"^[A-Za-z_][A-Za-z0-9_]*$")
+        self.assertNotEqual(fc_a, fc_b)
+
+    def test_journal_presets_graticule_interval_and_scalebar_ratio_gate(self):
+        rng = random.Random(SEED + 1004)
+        bmod = _load_module("prop_editorial_layout_v2", SCRIPTS_DIR / "core" / "build_editorial_layout.py")
+        emod = _load_module("prop_export_layout_ratio", SCRIPTS_DIR / "core" / "export_layout.py")
+
+        # All 4 presets exist with valid in-page bounds covering both editorial & journal families
+        self.assertEqual(
+            set(bmod.LAYOUT_PRESETS.keys()),
+            {"sidebar_a4_landscape", "a4_portrait", "journal_a4_landscape", "journal_bottom_legend"},
+        )
+        for pname, p in bmod.LAYOUT_PRESETS.items():
+            pw, ph = float(p["page_w"]), float(p["page_h"])
+            for key in ("map_box", "legend_box", "north_box"):
+                x1, y1, x2, y2 = p[key]
+                self.assertTrue(0 <= x1 < x2 <= pw and 0 <= y1 < y2 <= ph, f"Out-of-page {key} in {pname}")
+
+        # Graticule interval fuzz across county to continental spans
+        for _ in range(50):
+            span = 10.0 ** rng.uniform(-1.5, 1.8)
+            iv, mode = bmod.compute_nice_graticule_interval(span)
+            self.assertGreater(iv, 0)
+            self.assertIn(mode, ("dd", "dms"))
+            self.assertEqual(mode, "dd" if iv >= 1.0 else "dms")
+        for bad_span in (0.0, -1.0, math.nan, math.inf):
+            with self.assertRaises(ValueError):
+                bmod.compute_nice_graticule_interval(bad_span)
+
+        # export_layout --strict-carto flags scalebars too short (<10%) or too long (>45%) vs map frame width
+        class _CIMDoubleFillScaleBar:
+            def __init__(self, bar_w):
+                self.unitLabel = "km"
+                self.division = 5.0
+                self.units = {"uwkid": 9036}
+                self.barWidth = bar_w
+                self.anchor = "BottomLeftCorner"
+
+        def _make_ratio_layout(bar_w):
+            fmap = types.SimpleNamespace(name="M", listLayers=lambda: [], listTables=lambda: [])
+            frame = types.SimpleNamespace(
+                name="MF",
+                map=fmap,
+                elementWidth=200.0,
+                camera=types.SimpleNamespace(scale=500000.0),
+                getDefinition=lambda _v: types.SimpleNamespace(grids=[]),
+            )
+            sb = types.SimpleNamespace(
+                name="SB",
+                elementPositionX=24.0,
+                elementPositionY=22.0,
+                elementWidth=bar_w,
+                elementHeight=6.0,
+                getDefinition=lambda _v: _CIMDoubleFillScaleBar(bar_w),
+            )
+            return types.SimpleNamespace(
+                name="L",
+                pageWidth=297.0,
+                pageHeight=205.0,
+                pageUnits="MILLIMETER",
+                listElements=lambda k: [frame] if k == "MAPFRAME_ELEMENT" else ([sb] if k == "MAPSURROUND_ELEMENT" else []),
+            )
+
+        ok_pf = emod._collect_layout_preflight(_make_ratio_layout(44.0))
+        self.assertEqual(ok_pf["carto_issues"], [])
+        self.assertAlmostEqual(ok_pf["scale_bars"][0]["frame_ratio"], 0.22, places=2)
+
+        for bad_w in (12.0, 108.0):
+            bad_pf = emod._collect_layout_preflight(_make_ratio_layout(bad_w))
+            self.assertTrue(
+                any("条长占主图框宽度" in msg for msg in bad_pf["carto_issues"]),
+                f"Expected ratio issue for bar_w={bad_w}, got: {bad_pf['carto_issues']}",
+            )
+
+    def test_classify_raster_stretch_ticks_and_scientific_palettes(self):
+        rng = random.Random(SEED + 1005)
+        mod = _load_module("prop_classify_raster_v2", SCRIPTS_DIR / "symbology" / "classify_raster.py")
+
+        for expected_pal in ("diverging_rdbu", "rdylbu_r", "risk_5class", "imhof_topo"):
+            self.assertIn(expected_pal, mod.PALETTES)
+            self.assertEqual(len(mod.sample_palette(expected_pal, 6)), 6)
+
+        # Real-world ranges: DEM, LST, TVDI, and negative anomaly (must stay evenly spaced without lopsided top gap)
+        for vmin, vmax, n_t in ((508.48, 1634.0, 6), (63.0, 1809.0, 6), (18.0, 36.0, 7), (0.0, 1.0, 5), (-4.5, 4.5, 5)):
+            ticks = mod.compute_nice_stretch_ticks(vmin, vmax, n_ticks=n_t)
+            self.assertGreaterEqual(len(ticks), 3)
+            self.assertAlmostEqual(ticks[0][0], vmin, places=4)
+            self.assertAlmostEqual(ticks[-1][0], vmax, places=4)
+            gaps = [ticks[idx + 1][0] - ticks[idx][0] for idx in range(len(ticks) - 1)]
+            self.assertTrue(all(g > 0 for g in gaps))
+            # Top gap must never balloon to 3x the inner step
+            if len(gaps) >= 3:
+                inner_step = gaps[1]
+                self.assertLessEqual(gaps[-1], inner_step * 1.6, f"Lopsided top gap for {(vmin, vmax)}: {ticks}")
+            for _, lbl in ticks:
+                self.assertNotRegex(lbl, r"\d+\.\d{4,}")
+
+        self.assertEqual([lbl for _, lbl in mod.compute_nice_stretch_ticks(508.48, 1634.0, 6)], ["508", "750", "1000", "1250", "1500", "1634"])
+        self.assertEqual([lbl for _, lbl in mod.compute_nice_stretch_ticks(63.0, 1809.0, 6)], ["63", "400", "800", "1200", "1600", "1809"])
+        self.assertEqual([lbl for _, lbl in mod.compute_nice_stretch_ticks(0.0, 1.0, 5)], ["0", "0.25", "0.5", "0.75", "1"])
+
+        # Manual ticks & error paths
+        mticks = mod.compute_nice_stretch_ticks(18.0, 36.0, manual_ticks=[18, 24, 30, 36])
+        self.assertEqual([lbl for _, lbl in mticks], ["18", "24", "30", "36"])
+        with self.assertRaises(ValueError):
+            mod.compute_nice_stretch_ticks(10.0, 10.0)
+        with self.assertRaises(ValueError):
+            mod.compute_nice_stretch_ticks(0.0, 10.0, manual_ticks=[0.0, 10.0])
+
+        for _ in range(25):
+            lo = rng.uniform(-50.0, 200.0)
+            hi = lo + rng.uniform(0.5, 2500.0)
+            ticks = mod.compute_nice_stretch_ticks(lo, hi, n_ticks=rng.randint(3, 8))
+            self.assertGreaterEqual(len(ticks), 3)
+            self.assertLess(ticks[0][0], ticks[-1][0])
+
+    def test_clean_legend_preserves_renderer_label_and_protects_stretch_colorbar(self):
+        mod = _load_module("prop_clean_legend_v2", SCRIPTS_DIR / "core" / "clean_legend.py")
+
+        # Noise detection catches Blank.aprx 'Topographic' without false-positiving on Chinese DEM layers
+        self.assertTrue(mod.is_noise_layer_name("Topographic"))
+        self.assertTrue(mod.is_noise_layer_name("World Topographic Map"))
+        self.assertFalse(mod.is_noise_layer_name("地形高程"))
+
+        # resolve_simple_renderer_label respects vector_symbols.py custom labels unless rename_map overrides
+        self.assertEqual(mod.resolve_simple_renderer_label("鼓楼区", "街道边界", None), "街道边界")
+        self.assertEqual(mod.resolve_simple_renderer_label("鼓楼区", "街道边界", {"鼓楼区": "行政界线"}), "行政界线")
+        self.assertEqual(mod.resolve_simple_renderer_label("road.shp", "road.shp", None), "road")
+        self.assertEqual(mod.resolve_simple_renderer_label("water", "", None), "water")
+
+        class CIMSimpleRenderer:
+            def __init__(self, label):
+                self.label = label
+
+        class CIMRasterStretchColorizer:
+            stretchType = "MinimumMaximum"
+
+        class _FakeLyr:
+            def __init__(self, name, *, renderer=None, colorizer=None):
+                self.name = name
+                self.visible = True
+                self.isGroupLayer = False
+                self._def = types.SimpleNamespace(renderer=renderer, colorizer=colorizer)
+
+            def getDefinition(self, _v):
+                return self._def
+
+            def setDefinition(self, d):
+                self._def = d
+
+        lyr_vec = _FakeLyr("鼓楼区", renderer=CIMSimpleRenderer("街道边界"))
+        lyr_rst = _FakeLyr("地表温度", colorizer=CIMRasterStretchColorizer())
+        lyr_topo = _FakeLyr("Topographic", renderer=CIMSimpleRenderer("Topographic"))
+
+        it_vec = types.SimpleNamespace(name="鼓楼区", showLayerName=True, showHeading=True, showLabels=False, patchWidth=12.0, patchHeight=6.0, scaleToPatch=True)
+        it_rst = types.SimpleNamespace(name="地表温度", showLayerName=False, showHeading=True, showLabels=True, patchWidth=15.0, patchHeight=70.0, scaleToPatch=True)
+        it_topo = types.SimpleNamespace(name="Topographic", showLayerName=True, showHeading=True, showLabels=False, patchWidth=12.0, patchHeight=6.0, scaleToPatch=True)
+
+        class _FakeLeg:
+            def __init__(self):
+                self.name = "MapLegend"
+                self.syncNewLayer = True
+                self.syncLayerOrder = True
+                self.syncLayerVisibility = True
+                self.elementPositionX = 224.0
+                self.elementPositionY = 174.0
+                self.elementWidth = 58.0
+                self.elementHeight = 90.0
+                self.items = [types.SimpleNamespace(name="鼓楼区"), types.SimpleNamespace(name="地表温度"), types.SimpleNamespace(name="Topographic")]
+                self._cim = types.SimpleNamespace(
+                    autoAdd=True,
+                    showTitle=True,
+                    title="Legend",
+                    graphicFrame=types.SimpleNamespace(backgroundSymbol=None, borderSymbol=None),
+                    items=[it_vec, it_rst, it_topo],
+                )
+
+            def removeItem(self, it):
+                self.items = [x for x in self.items if x.name != it.name]
+
+            def moveItem(self, ref, tgt, pos):
+                self.items = [x for x in self.items if x.name != tgt.name]
+                idx = next(i for i, x in enumerate(self.items) if x.name == ref.name)
+                self.items.insert(idx if pos == "BEFORE" else idx + 1, tgt)
+
+            def getDefinition(self, _v):
+                return self._cim
+
+            def setDefinition(self, c):
+                self._cim = c
+
+        fleg = _FakeLeg()
+        fmap = types.SimpleNamespace(listLayers=lambda: [lyr_vec, lyr_rst, lyr_topo])
+        fmf = types.SimpleNamespace(name="MainMapFrame", map=fmap)
+        flyt = types.SimpleNamespace(listElements=lambda k: [fleg] if k == "LEGEND_ELEMENT" else [])
+
+        with mock.patch.object(mod, "arcpy", object()), \
+             mock.patch.object(mod, "cim", object()), \
+             mock.patch.object(mod, "_text_sym", return_value="T"), \
+             mock.patch.object(mod, "_poly_ref", return_value="P"), \
+             mock.patch.object(mod, "_line_ref", return_value="L"):
+            res = mod.polish_legend_on_layout(None, flyt, fmf, order_layers=["地表温度", "鼓楼区"])
+
+        # Custom renderer.label preserved without rename_map!
+        self.assertEqual(lyr_vec._def.renderer.label, "街道边界")
+        # Continuous raster patch forced to 0 so colorbar never vanishes!
+        self.assertEqual(it_rst.patchWidth, 0.0)
+        self.assertEqual(it_rst.patchHeight, 0.0)
+        self.assertFalse(it_rst.scaleToPatch)
+        self.assertTrue(it_rst.showLayerName)
+        # All three sync flags disabled & Topographic removed & order enforced
+        self.assertFalse(fleg.syncNewLayer)
+        self.assertFalse(fleg.syncLayerOrder)
+        self.assertFalse(fleg.syncLayerVisibility)
+        self.assertEqual([x.name for x in fleg.items], ["地表温度", "鼓楼区"])
+        self.assertEqual([x["mode"] for x in res["kept_items"]], ["stretch", "simple"])
+
+    def test_vector_polygon_casing_scale_margin_and_north_arrow_guard(self):
+        vmod = _load_module("prop_vector_symbols_v2", SCRIPTS_DIR / "symbology" / "vector_symbols.py")
+        bmod = _load_module("prop_editorial_layout_v3", SCRIPTS_DIR / "core" / "build_editorial_layout.py")
+
+        # Polygon dual-stroke casing (e.g. inset zoom box or boundary over imagery)
+        poly_box = vmod.normalize_layer_spec(
+            {
+                "name": "局部放大框",
+                "kind": "polygon",
+                "stroke": "#FFE600",
+                "stroke_width": 1.4,
+                "casing": "#181A1C",
+                "casing_width": 2.8,
+                "casing_alpha": 90,
+                "transparency": 15,
+            }
+        )
+        self.assertEqual(poly_box["casing_rgb"], (0x18, 0x1A, 0x1C))
+        self.assertEqual(poly_box["casing_width"], 2.8)
+        self.assertEqual(poly_box["casing_alpha"], 90.0)
+        self.assertEqual(poly_box["transparency"], 15.0)
+
+        # Default margin_ratio=0.04 picks 1:80,000 for 11,513 m vertical Gulou extent in 157 mm frame (not 1:100,000)
+        self.assertEqual(bmod.compute_nice_map_scale(7200.0, 11513.0, 196.0, 157.0), 80000)
+
+        # North Arrow overlapping CIMCharacterMarker layers auto-separated
+        class CIMCharacterMarker:
+            def __init__(self, ox=0.0, oy=0.0):
+                self.offsetX = ox
+                self.offsetY = oy
+                self.symbol = None
+
+        cm1, cm2 = CIMCharacterMarker(0.0, 0.0), CIMCharacterMarker(0.0, 0.0)
+        na_overlap = types.SimpleNamespace(
+            pointSymbol=types.SimpleNamespace(symbol=types.SimpleNamespace(symbolLayers=[cm1, cm2]))
+        )
+        with mock.patch.object(bmod, "_recolor_black_cim", lambda *a, **k: None):
+            self.assertTrue(bmod._fix_north_arrow_cim(na_overlap, (50, 58, 68)))
+        self.assertEqual(cm1.offsetY, 14.0)
+        self.assertEqual(cm2.offsetY, -8.0)
+
+        # Single-layer north arrow untouched
+        cm_single = CIMCharacterMarker(0.0, 0.0)
+        na_ok = types.SimpleNamespace(
+            pointSymbol=types.SimpleNamespace(symbol=types.SimpleNamespace(symbolLayers=[cm_single]))
+        )
+        with mock.patch.object(bmod, "_recolor_black_cim", lambda *a, **k: None):
+            self.assertFalse(bmod._fix_north_arrow_cim(na_ok, (50, 58, 68)))
+        self.assertEqual(cm_single.offsetY, 0.0)
+
+    def test_export_layout_title_frame_overlap_and_stretch_preflight_gates(self):
+        emod = _load_module("prop_export_layout_v3", SCRIPTS_DIR / "core" / "export_layout.py")
+
+        class CIMRasterStretchColorizer:
+            def __init__(self, stretch_type):
+                self.stretchType = stretch_type
+
+        class _FakeRasterLyr:
+            def __init__(self, name, st):
+                self.name = name
+                self.isBroken = False
+                self._def = types.SimpleNamespace(renderer=None, colorizer=CIMRasterStretchColorizer(st))
+
+            def getDefinition(self, _v):
+                return self._def
+
+        def _build_scene(bad: bool):
+            lyr = _FakeRasterLyr("地表温度", "MinMax" if bad else "MinimumMaximum")
+            fmap = types.SimpleNamespace(name="M", listLayers=lambda: [lyr], listTables=lambda: [])
+            frame = types.SimpleNamespace(
+                name="MainMapFrame",
+                map=fmap,
+                elementPositionX=16.0,
+                elementPositionY=17.0,
+                elementWidth=196.0,
+                elementHeight=157.0,
+                camera=types.SimpleNamespace(scale=100000.0),
+                getDefinition=lambda _v: types.SimpleNamespace(grids=[]),
+            )
+            title = types.SimpleNamespace(
+                name="TitleText",
+                text="地表温度分布图",
+                isOverflowing=False,
+                elementPositionX=114.0,
+                # Bad: y=165 overlaps frame [17..174]; Good: y=193 above frame
+                elementPositionY=165.0 if bad else 193.0,
+                elementWidth=90.0,
+                elementHeight=10.0,
+                getDefinition=lambda _v: types.SimpleNamespace(anchor="TopMidPoint"),
+            )
+            leg_it = types.SimpleNamespace(
+                name="地表温度",
+                showLayerName=True,
+                showLabels=True,
+                patchWidth=15.0 if bad else 0.0,
+                patchHeight=70.0 if bad else 0.0,
+            )
+            leg = types.SimpleNamespace(
+                name="MapLegend",
+                elementPositionX=224.0,
+                elementPositionY=174.0,
+                elementWidth=55.0,
+                elementHeight=70.0,
+                getDefinition=lambda _v: types.SimpleNamespace(
+                    title="图例",
+                    showTitle=True,
+                    anchor="TopLeftCorner",
+                    items=[leg_it],
+                ),
+            )
+            return types.SimpleNamespace(
+                name="L",
+                pageWidth=297.0,
+                pageHeight=205.0,
+                pageUnits="MILLIMETER",
+                listElements=lambda k: (
+                    [frame] if k == "MAPFRAME_ELEMENT"
+                    else [title] if k == "TEXT_ELEMENT"
+                    else [leg] if k == "LEGEND_ELEMENT"
+                    else []
+                ),
+            )
+
+        ok_pf = emod._collect_layout_preflight(_build_scene(bad=False))
+        self.assertEqual(ok_pf["carto_issues"], [])
+
+        bad_pf = emod._collect_layout_preflight(_build_scene(bad=True))
+        joined = "\n".join(bad_pf["carto_issues"])
+        self.assertIn("拉伸类型无效", joined)
+        self.assertIn("固定色块尺寸", joined)
+        self.assertIn("标题元素压盖地图框", joined)
+
+    def test_title_wrap_semantics_int_scalebar_preference_and_350k_scale(self):
+        bmod = _load_module("prop_editorial_layout_v4", SCRIPTS_DIR / "core" / "build_editorial_layout.py")
+        smod = _load_module("prop_setup_scalebar_v4", SCRIPTS_DIR / "core" / "setup_scalebar.py")
+
+        # Never chop Chinese phrases like '居民点' in half
+        self.assertEqual(
+            bmod.wrap_title("研究区地形起伏与居民点—学校分布图", max_chars_per_line=10),
+            "研究区地形起伏与\n居民点—学校分布图",
+        )
+        # 3.5 mantissa fills 300k..400k gap cleanly
+        self.assertEqual(bmod.compute_nice_map_scale(59300.0, 42100.0, 196.0, 157.0), 350000)
+        self.assertEqual(bmod.compute_nice_map_scale(59300.0, 42100.0, 179.0, 188.0, margin_ratio=0.025), 350000)
+
+        # Clean integer division (2 km or 5 km) wins over decimal 2.5 km at 1:350,000 on 179 mm sidebar frame
+        sb = smod.compute_nice_scalebar(179.0, 350000.0, divisions=4, unit="auto", label_lang="en")
+        self.assertEqual(sb["division"], round(sb["division"]))
+        self.assertIn(sb["division"], (2.0, 5.0))
+        self.assertEqual(sb["unit"], "km")
+
+    def test_prep_layers_xy_detection_extract_rules_and_unsafe_gdb_block(self):
+        pmod = _load_module("prop_prep_layers", SCRIPTS_DIR / "core" / "prep_layers.py")
+
+        self.assertEqual(pmod.detect_xy_fields(["OID", "Lon", "Lat", "Pop_all"]), ("Lon", "Lat"))
+        self.assertEqual(pmod.detect_xy_fields(["id", "经度", "纬度"]), ("经度", "纬度"))
+        self.assertEqual(pmod.detect_xy_fields(["a", "cx", "cy"], "cx", "cy"), ("cx", "cy"))
+        with self.assertRaises(ValueError):
+            pmod.detect_xy_fields(["id", "name"])
+        with self.assertRaises(ValueError):
+            pmod.detect_xy_fields(["x", "y"], "x", "x")
+
+        rules = pmod.parse_extract_rules(
+            ["roads_motorway:fclass IN ('motorway','trunk')", "roads_primary:fclass = 'primary'"]
+        )
+        self.assertEqual(len(rules), 2)
+        self.assertEqual(rules[0][0], "roads_motorway")
+        for bad_rules in (
+            [],
+            ["missing_colon"],
+            ["123bad:a=1"],
+            ["中文名:a=1"],
+            ["ok:"],
+            ["dup:a=1", "dup:b=2"],
+        ):
+            with self.assertRaises(ValueError):
+                pmod.parse_extract_rules(bad_rules)
+
+        with self.assertRaises(ValueError):
+            pmod._ensure_gdb(Path(r"E:\arcgispro 3.7\Resources\ArcToolBox\Services\routingservices\data\Blank.gdb"))
+
+
 if __name__ == "__main__":
     unittest.main()

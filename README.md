@@ -2,7 +2,7 @@
   <img src="./assets/readme/hero.svg" width="100%" alt="arcgispro-zhitu — ArcGIS Pro 空间分析与制图 Skill">
 </p>
 
-这是一个用于 **ArcGIS Pro 3.x 和 ArcPy** 的空间分析与制图 Skill。启用时会先检查本机和客户端的 ArcGIS Pro MCP 状态，再自动定位本机 ArcPy 并复制出可写的工程副本，在副本里完成数据分析、符号配色、在线底图加载和布局排版；导出前还会检查图层断链、文字溢出和经纬网 `60″` 进位错误，减少改坏原工程和反复返工的情况。
+这是一个用于 **ArcGIS Pro 3.x 和 ArcPy** 的空间分析与制图 Skill。启用时会先检查本机和客户端的 ArcGIS Pro MCP 状态，再自动定位本机 ArcPy 并复制出可写的工程副本，通过内置的 CSV/路网/山影前处理、矢量符号、栅格分级与连续拉伸、学术经纬网和杂志侧栏多风格布局、活比例尺与图例净化脚本完成制图；导出前还会自动检查图层断链、文字溢出、元素碰撞以及比例尺和图例细节，减少改坏原工程和反复返工的情况。
 
 ## 安装
 
@@ -83,15 +83,15 @@ py -3 scripts/core/setup_dependencies.py --mcp-dir "<MCP安装目录>" --apply
 ## 自检与常见问题
 
 ```text
-# 离线自检（不需要打开 ArcGIS Pro，含 33 条纯标准库属性测试）
+# 离线自检（不需要打开 ArcGIS Pro，含 46 条纯标准库属性测试）
 py -3 scripts/core/check_mcp.py
 py -3 scripts/core/load_local_config.py --check
 py -3 scripts/core/setup_dependencies.py
 py -3 scripts/basemap/generate_basemap_lyrx.py --list
 py -3 -m unittest discover -s tests -v
 
-# 已安装 ArcGIS Pro 时的布局导出前检查
-"<arcgispro-py3>/python.exe" scripts/core/export_layout.py --project <工程副本.aprx> --layout <布局名> --preflight-only
+# 已安装 ArcGIS Pro 时的布局与图面细节预检
+"<arcgispro-py3>/python.exe" scripts/core/export_layout.py --project <工程副本.aprx> --layout <布局名> --preflight-only --strict-carto
 ```
 
 <details>
