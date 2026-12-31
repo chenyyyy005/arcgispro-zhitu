@@ -57,6 +57,7 @@ GRATICULE_CANDIDATES_DEG = (
 LAYOUT_PRESETS: dict[str, dict[str, object]] = {
     "sidebar_a4_landscape": {
         "style_family": "editorial",
+        "legend_pos": "right",
         "page_w": 297.0,
         "page_h": 210.0,
         "page_bg": (250, 249, 245, 100.0),
@@ -71,18 +72,19 @@ LAYOUT_PRESETS: dict[str, dict[str, object]] = {
         "title_max_chars": 10,
         "accent_line": (207.0, 169.0, 232.0, 169.0),
         "title_divider": (207.0, 164.0, 277.0, 164.0),
-        "legend_box": (207.0, 50.0, 277.0, 159.0),
-        "legend_max_h": 106.0,
+        "legend_box": (207.0, 54.0, 277.0, 159.0),
+        "legend_max_h": 102.0,
         "legend_columns": 1,
         "legend_card_bg": False,
-        "footer_divider": (207.0, 46.5, 277.0, 46.5),
-        "scalebar_xy": (207.0, 32.0),
+        "footer_divider": (207.0, 50.5, 277.0, 50.5),
+        "scalebar_xy": (207.0, 36.0),
         "scalebar_in_frame": False,
-        "meta_xy": (207.0, 25.5),
+        "meta_xy": (207.0, 29.0),
         "default_graticule": "none",
     },
     "a4_portrait": {
         "style_family": "editorial",
+        "legend_pos": "bottom",
         "page_w": 210.0,
         "page_h": 297.0,
         "page_bg": (250, 249, 245, 100.0),
@@ -99,7 +101,7 @@ LAYOUT_PRESETS: dict[str, dict[str, object]] = {
         "title_divider": None,
         "legend_box": (18.0, 16.0, 130.0, 63.0),
         "legend_max_h": 46.0,
-        "legend_columns": 1,
+        "legend_columns": 2,
         "legend_card_bg": False,
         "footer_divider": None,
         "scalebar_xy": (136.0, 46.0),
@@ -109,22 +111,23 @@ LAYOUT_PRESETS: dict[str, dict[str, object]] = {
     },
     "journal_a4_landscape": {
         "style_family": "journal",
+        "legend_pos": "right",
         "page_w": 297.0,
-        "page_h": 205.0,
+        "page_h": 210.0,
         "page_bg": None,
         "map_bg": (255, 255, 255, 100.0),
-        "map_box": (16.0, 17.0, 212.0, 174.0),
+        "map_box": (16.0, 17.0, 212.0, 178.0),
         "card_box": None,
-        "north_box": (196.0, 155.0, 206.0, 169.5),
+        "north_box": (196.0, 159.0, 206.0, 173.5),
         "title_align": "center",
         "kicker_xy": None,
-        "title_xy": (148.5, 193.5),
+        "title_xy": (148.5, 198.0),
         "title_size": 14.5,
         "title_max_chars": 28,
         "accent_line": None,
         "title_divider": None,
-        "legend_box": (224.0, 22.0, 288.0, 174.0),
-        "legend_max_h": 148.0,
+        "legend_box": (224.0, 22.0, 288.0, 178.0),
+        "legend_max_h": 152.0,
         "legend_columns": 1,
         "legend_card_bg": False,
         "footer_divider": None,
@@ -135,6 +138,7 @@ LAYOUT_PRESETS: dict[str, dict[str, object]] = {
     },
     "journal_bottom_legend": {
         "style_family": "journal",
+        "legend_pos": "bottom",
         "page_w": 297.0,
         "page_h": 210.0,
         "page_bg": None,
@@ -160,6 +164,209 @@ LAYOUT_PRESETS: dict[str, dict[str, object]] = {
         "default_graticule": "auto",
     },
 }
+
+PAGE_SIZES_MM: dict[str, tuple[float, float]] = {
+    "a4": (297.0, 210.0),
+    "a4_landscape": (297.0, 210.0),
+    "a4_portrait": (210.0, 297.0),
+    "a3": (420.0, 297.0),
+    "a3_landscape": (420.0, 297.0),
+    "a3_portrait": (297.0, 420.0),
+    "16x9": (338.67, 190.5),
+    "widescreen": (338.67, 190.5),
+}
+
+
+def parse_page_size(spec: str) -> tuple[float, float]:
+    """解析页面尺寸：支持 a4/a4_portrait/a3/a3_portrait/16x9 或 WxH（mm，如 180x128）。"""
+    tok = (spec or "").strip().lower()
+    if tok in PAGE_SIZES_MM:
+        return PAGE_SIZES_MM[tok]
+    if "x" in tok:
+        parts = tok.split("x", 1)
+        try:
+            w, h = float(parts[0].strip()), float(parts[1].strip())
+        except ValueError as exc:
+            raise ValueError(f"无效页面尺寸：{spec!r}（示例：a4 / a3 / 16x9 / 180x128）") from exc
+        if not (100.0 <= w <= 1200.0 and 100.0 <= h <= 1200.0):
+            raise ValueError(f"自定义页面尺寸（mm）须在 100..1200 范围内：{w}×{h}")
+        return (round(w, 2), round(h, 2))
+    raise ValueError(f"未知 --page-size：{spec!r}；可选：{', '.join(sorted(PAGE_SIZES_MM))} 或 WxH（mm）")
+
+
+def build_layout_spec(
+    preset_name: str,
+    *,
+    page_size: str | None = None,
+    legend_pos: str | None = None,
+) -> dict[str, object]:
+    """根据预设风格、页面尺寸（--page-size）与图例方位（--legend-pos right|bottom）参数化生成零碰撞版面坐标。"""
+    if preset_name not in LAYOUT_PRESETS:
+        raise ValueError(f"未知预设：{preset_name!r}")
+    base = dict(LAYOUT_PRESETS[preset_name])
+    eff_lpos = (legend_pos or str(base["legend_pos"])).strip().lower()
+    if eff_lpos not in ("right", "bottom"):
+        raise ValueError(f"--legend-pos 仅支持 right 或 bottom：{legend_pos!r}")
+
+    if not page_size and eff_lpos == base["legend_pos"]:
+        return base
+
+    pw, ph = parse_page_size(page_size) if page_size else (float(base["page_w"]), float(base["page_h"]))
+    family = str(base["style_family"])
+
+    if family == "journal":
+        if eff_lpos == "right":
+            mx = max(10.0 if pw < 220.0 else 14.0, round(pw * 0.048, 1))
+            mb = max(11.0 if ph < 160.0 else 15.0, round(ph * 0.080, 1))
+            top_band = max(17.0 if ph < 160.0 else 24.0, round(ph * 0.135, 1))
+            leg_w = max(44.0 if pw < 220.0 else 56.0, min(86.0, round(pw * 0.225, 1)))
+            grat_gap = 11.0 if pw < 220.0 else 14.5
+            map_x2 = round(pw - mx - leg_w - grat_gap, 1)
+            map_y2 = round(ph - top_band, 1)
+            if map_x2 - mx < 60.0 or map_y2 - mb < 52.0:
+                raise ValueError(f"页面 {pw}×{ph} mm 过窄，无法装配学术左图右图例版面")
+            return {
+                "style_family": "journal",
+                "legend_pos": "right",
+                "page_w": pw,
+                "page_h": ph,
+                "page_bg": None,
+                "map_bg": (255, 255, 255, 100.0),
+                "map_box": (mx, mb, map_x2, map_y2),
+                "card_box": None,
+                "north_box": (round(map_x2 - 15.0, 1), round(map_y2 - 18.0, 1), round(map_x2 - 5.5, 1), round(map_y2 - 4.0, 1)),
+                "title_align": "center",
+                "kicker_xy": None,
+                "title_xy": (round(pw / 2.0, 1), round(ph - max(7.0 if ph < 160.0 else 9.0, top_band * 0.34), 1)),
+                "title_size": 16.0 if pw >= 360.0 else (12.0 if pw < 220.0 else 14.5),
+                "title_max_chars": 34 if pw >= 330.0 else (20 if pw < 220.0 else 28),
+                "accent_line": None,
+                "title_divider": None,
+                "legend_box": (round(map_x2 + grat_gap, 1), round(mb + 3.0, 1), round(pw - mx + 3.0, 1), map_y2),
+                "legend_max_h": round(map_y2 - mb - 5.0, 1),
+                "legend_columns": 1,
+                "legend_card_bg": False,
+                "footer_divider": None,
+                "scalebar_xy": (round(mx + 5.0, 1), round(mb + 4.5, 1)),
+                "scalebar_in_frame": True,
+                "meta_xy": None,
+                "default_graticule": "auto",
+            }
+        # journal + bottom
+        mx = max(11.0 if pw < 220.0 else 16.0, round(pw * 0.055, 1))
+        top_band = max(16.0 if ph < 160.0 else 24.0, round(ph * 0.125, 1))
+        leg_h = max(25.0 if ph < 160.0 else 38.0, min(62.0, round(ph * 0.215, 1)))
+        grat_gap_b = 8.5 if ph < 160.0 else 11.0
+        leg_y1 = 5.0 if ph < 160.0 else 8.0
+        leg_y2 = round(leg_y1 + leg_h, 1)
+        map_y1 = round(leg_y2 + grat_gap_b, 1)
+        map_y2 = round(ph - top_band, 1)
+        map_x2 = round(pw - mx, 1)
+        if map_x2 - mx < 60.0 or map_y2 - map_y1 < 50.0:
+            raise ValueError(f"页面 {pw}×{ph} mm 过小，无法装配学术上图下图例版面")
+        return {
+            "style_family": "journal",
+            "legend_pos": "bottom",
+            "page_w": pw,
+            "page_h": ph,
+            "page_bg": None,
+            "map_bg": (255, 255, 255, 100.0),
+            "map_box": (mx, map_y1, map_x2, map_y2),
+            "card_box": None,
+            "north_box": (round(map_x2 - 17.0, 1), round(map_y2 - 19.0, 1), round(map_x2 - 7.0, 1), round(map_y2 - 4.5, 1)),
+            "title_align": "center",
+            "kicker_xy": None,
+            "title_xy": (round(pw / 2.0, 1), round(ph - max(9.5, top_band * 0.36), 1)),
+            "title_size": 16.0 if pw >= 360.0 else 14.5,
+            "title_max_chars": 34 if pw >= 330.0 else 28,
+            "accent_line": None,
+            "title_divider": None,
+            "legend_box": (mx, leg_y1, map_x2, leg_y2),
+            "legend_max_h": round(leg_h + 1.0, 1),
+            "legend_columns": 3 if (map_x2 - mx) >= 210.0 else 2,
+            "legend_card_bg": True,
+            "footer_divider": None,
+            "scalebar_xy": (round(mx + 6.0, 1), round(map_y1 + 5.0, 1)),
+            "scalebar_in_frame": True,
+            "meta_xy": None,
+            "default_graticule": "auto",
+        }
+
+    # editorial family
+    pad = max(8.0, round(min(pw, ph) * 0.052, 1))
+    gap = max(6.0, round(min(pw, ph) * 0.032, 1))
+    if eff_lpos == "right":
+        card_w = max(66.0, min(112.0, round(pw * 0.295, 1)))
+        map_x2 = round(pw - pad - card_w - gap, 1)
+        map_y2 = round(ph - pad, 1)
+        cx1, cy1, cx2, cy2 = round(map_x2 + gap, 1), pad, round(pw - pad, 1), map_y2
+        in_pad = max(6.0, round(card_w * 0.092, 1))
+        ix1, ix2 = round(cx1 + in_pad, 1), round(cx2 - in_pad, 1)
+        tsize = 15.5 if card_w >= 95.0 else (15.0 if card_w >= 82.0 else 12.0)
+        tmax = max(8, int(round((ix2 - ix1) / (tsize * 0.44))))
+        footer_y = round(cy1 + max(33.0, min(40.0, ph * 0.19)), 1)
+        title_div_y = round(cy2 - (35.0 if ph >= 170.0 else 28.0), 1)
+        return {
+            "style_family": "editorial",
+            "legend_pos": "right",
+            "page_w": pw,
+            "page_h": ph,
+            "page_bg": (250, 249, 245, 100.0),
+            "map_bg": (246, 244, 238, 100.0),
+            "map_box": (pad, pad, map_x2, map_y2),
+            "card_box": (cx1, cy1, cx2, cy2),
+            "north_box": (round(map_x2 - 14.0, 1), round(map_y2 - 19.0, 1), round(map_x2 - 5.0, 1), round(map_y2 - 5.5, 1)),
+            "title_align": "left",
+            "kicker_xy": (ix1, round(cy2 - 6.0, 1)),
+            "title_xy": (ix1, round(cy2 - 12.0, 1)),
+            "title_size": tsize,
+            "title_max_chars": tmax,
+            "accent_line": (ix1, round(title_div_y + 4.5, 1), round(ix1 + min(26.0, (ix2 - ix1) * 0.42), 1), round(title_div_y + 4.5, 1)),
+            "title_divider": (ix1, title_div_y, ix2, title_div_y),
+            "legend_box": (ix1, round(footer_y + 3.5, 1), ix2, round(title_div_y - 4.5, 1)),
+            "legend_max_h": round(max(30.0, title_div_y - footer_y - 10.0), 1),
+            "legend_columns": 1,
+            "legend_card_bg": False,
+            "footer_divider": (ix1, footer_y, ix2, footer_y),
+            "scalebar_xy": (ix1, round(cy1 + max(20.0, (footer_y - cy1) * 0.62), 1)),
+            "scalebar_in_frame": False,
+            "meta_xy": (ix1, round(cy1 + max(15.0, (footer_y - cy1) * 0.44), 1)),
+            "default_graticule": "none",
+        }
+    # editorial + bottom
+    top_title = 28.0
+    card_h = max(48.0, min(68.0, round(ph * 0.21, 1)))
+    cy1, cy2 = pad, round(pad + card_h, 1)
+    map_y1, map_y2 = round(cy2 + gap, 1), round(ph - top_title, 1)
+    x1, x2 = pad, round(pw - pad, 1)
+    leg_x2 = round(x1 + (x2 - x1) * 0.62, 1)
+    return {
+        "style_family": "editorial",
+        "legend_pos": "bottom",
+        "page_w": pw,
+        "page_h": ph,
+        "page_bg": (250, 249, 245, 100.0),
+        "map_bg": (246, 244, 238, 100.0),
+        "map_box": (x1, map_y1, x2, map_y2),
+        "card_box": (x1, cy1, x2, cy2),
+        "north_box": (round(x2 - 14.0, 1), round(map_y2 - 19.0, 1), round(x2 - 5.0, 1), round(map_y2 - 5.5, 1)),
+        "title_align": "left",
+        "kicker_xy": (x1, round(ph - 9.5, 1)),
+        "title_xy": (x1, round(ph - 15.5, 1)),
+        "title_size": 15.0,
+        "title_max_chars": 24,
+        "accent_line": (x1, round(ph - 24.5, 1), round(x1 + 30.0, 1), round(ph - 24.5, 1)),
+        "title_divider": None,
+        "legend_box": (round(x1 + 6.0, 1), round(cy1 + 5.0, 1), leg_x2, round(cy2 - 5.0, 1)),
+        "legend_max_h": round(card_h - 11.0, 1),
+        "legend_columns": 2 if (leg_x2 - x1) >= 95.0 else 1,
+        "legend_card_bg": False,
+        "footer_divider": None,
+        "scalebar_xy": (round(leg_x2 + 6.0, 1), round(cy1 + card_h * 0.56, 1)),
+        "scalebar_in_frame": False,
+        "meta_xy": (round(leg_x2 + 6.0, 1), round(cy1 + card_h * 0.34, 1)),
+        "default_graticule": "none",
+    }
 
 
 def compute_nice_map_scale(
@@ -201,26 +408,211 @@ def compute_nice_graticule_interval(span_deg: float, target_ticks: float = 3.5) 
     return (float(best), mode)
 
 
+def _is_safe_title_split(text: str, idx: int) -> bool:
+    """禁止在括号内部（如（10 m））、英文词/数字内部或数字与单位之间断行。"""
+    if idx <= 0 or idx >= len(text):
+        return False
+    depth = 0
+    for ch in text[:idx]:
+        if ch in "（([【":
+            depth += 1
+        elif ch in "）)]】" and depth > 0:
+            depth -= 1
+    if depth > 0:
+        return False
+    left, right = text[idx - 1], text[idx]
+    if left.isascii() and right.isascii() and (left.isalnum() or left in ".-") and (right.isalnum() or right == "."):
+        return False
+    # 防止在 "10 m" / "3 h" / "500 m" 的空格处把数字和单位劈成两行
+    if left == " " and idx >= 2 and text[idx - 2].isascii() and text[idx - 2].isdigit() and right.isascii() and right.isalpha():
+        return False
+    return True
+
+
 def wrap_title(title: str, max_chars_per_line: int = 10) -> str:
-    """若单行标题超过安全字数，优先在标点、连接词或破折号处自然折成两行（避免劈开词组）。"""
+    """若单行标题超过安全字数，优先在标点、连接词或破折号处自然折成两行（避免劈开括号、数字单位或词组）。"""
     text = (title or "").strip()
     if "\n" in text or len(text) <= max_chars_per_line:
         return text
-    strong_seps = ("、", "，", "：", " ", "·", "—", "–", "-")
+    strong_seps = ("、", "，", "：", " ", "·", "—", "–", "-", "）", ")")
     soft_seps = ("与", "及", "和", "的")
     low_bound = max(3, max_chars_per_line - 5)
     high_bound = min(max_chars_per_line, len(text) - 1)
     for idx in range(high_bound, low_bound, -1):
-        if text[idx - 1] in strong_seps:
+        if text[idx - 1] in strong_seps and _is_safe_title_split(text, idx):
             return text[:idx].rstrip() + "\n" + text[idx:].lstrip()
     for idx in range(high_bound, low_bound, -1):
-        if text[idx - 1] in soft_seps:
+        if text[idx - 1] in soft_seps and _is_safe_title_split(text, idx):
             return text[:idx].rstrip() + "\n" + text[idx:].lstrip()
-    for idx in range(max_chars_per_line + 1, min(max_chars_per_line + 3, len(text))):
-        if text[idx - 1] in strong_seps:
+    for idx in range(max_chars_per_line + 1, min(max_chars_per_line + 4, len(text))):
+        if (text[idx - 1] in strong_seps or text[idx - 1] in soft_seps) and _is_safe_title_split(text, idx):
             return text[:idx].rstrip() + "\n" + text[idx:].lstrip()
     split_at = min(max_chars_per_line, (len(text) + 1) // 2)
+    for offset in range(0, len(text)):
+        for cand in (split_at - offset, split_at + offset):
+            if 2 <= cand <= len(text) - 2 and _is_safe_title_split(text, cand):
+                return text[:cand].rstrip() + "\n" + text[cand:].lstrip()
     return text[:split_at] + "\n" + text[split_at:]
+
+
+def wrap_meta_text(text: str, max_width_mm: float, font_size_pt: float = 6.8) -> str:
+    """按信息卡片可用宽度自动折行落款文本，防止 PointText 右端探出 InfoCard 边界（纯标准库可单测）。"""
+    raw = (text or "").replace("\\n", "\n").strip()
+    if not raw or max_width_mm <= 10.0:
+        return raw
+    # 经验字宽：1 个中文全角字符约 font_size_pt * 0.365 mm，ASCII 半角约占 0.55 个全角单位
+    max_units = max(10.0, float(max_width_mm) / max(float(font_size_pt) * 0.365, 1.0))
+
+    def _vis_units(s: str) -> float:
+        return sum(1.0 if ord(ch) > 127 else 0.55 for ch in s)
+
+    seps = ("｜", "|", "；", ";", "，", "、", " ")
+    out_lines: list[str] = []
+    for line in raw.splitlines():
+        cur = line.strip()
+        if not cur:
+            continue
+        while _vis_units(cur) > max_units:
+            acc = 0.0
+            limit_idx = len(cur)
+            for idx, ch in enumerate(cur):
+                acc += 1.0 if ord(ch) > 127 else 0.55
+                if acc > max_units:
+                    limit_idx = max(1, idx)
+                    break
+            cut = -1
+            for idx in range(limit_idx, max(1, limit_idx // 2) - 1, -1):
+                if cur[idx - 1] in seps:
+                    cut = idx
+                    break
+            if cut <= 0:
+                cut = limit_idx
+            head = cur[:cut].rstrip(" ｜|；;，、")
+            tail = cur[cut:].lstrip(" ｜|；;，、")
+            if not head:
+                head = cur[:limit_idx]
+                tail = cur[limit_idx:].lstrip()
+            out_lines.append(head)
+            cur = tail
+            if not cur:
+                break
+        if cur:
+            out_lines.append(cur)
+    return "\n".join(out_lines)
+
+
+def compute_north_arrow_candidates(
+    map_box: tuple[float, float, float, float],
+    north_w: float = 9.5,
+    north_h: float = 14.0,
+    pad_x: float = 5.0,
+    pad_y: float = 4.5,
+    skip_corners: tuple[str, ...] = (),
+) -> list[tuple[str, tuple[float, float, float, float]]]:
+    """生成主图框四角指北针候选包围盒（按右上→左上→右下→左下排序，自动跳过被框内比例尺占用的角）。"""
+    x1, y1, x2, y2 = (float(map_box[0]), float(map_box[1]), float(map_box[2]), float(map_box[3]))
+    nw = max(6.0, float(north_w))
+    nh = max(8.0, float(north_h))
+    px = max(2.5, float(pad_x))
+    py = max(2.5, float(pad_y))
+    all_cands: list[tuple[str, tuple[float, float, float, float]]] = [
+        ("top_right", (round(x2 - px - nw, 2), round(y2 - py - nh, 2), round(x2 - px, 2), round(y2 - py, 2))),
+        ("top_left", (round(x1 + px, 2), round(y2 - py - nh, 2), round(x1 + px + nw, 2), round(y2 - py, 2))),
+        ("bottom_right", (round(x2 - px - nw, 2), round(y1 + py, 2), round(x2 - px, 2), round(y1 + py + nh, 2))),
+        ("bottom_left", (round(x1 + px, 2), round(y1 + py, 2), round(x1 + px + nw, 2), round(y1 + py + nh, 2))),
+    ]
+    skip = set(skip_corners)
+    return [(name, box) for name, box in all_cands if name not in skip]
+
+
+def _choose_north_arrow_box(
+    mf,
+    m,
+    map_box: tuple[float, float, float, float],
+    default_north_box: tuple[float, float, float, float],
+    focus_lyr,
+    *,
+    corner_mode: str = "auto",
+    scalebar_in_frame: bool = False,
+) -> tuple[tuple[float, float, float, float], str, int]:
+    """检测研究区主体在主图框四角的几何覆盖，优先将指北针放到 0 碰撞留白角（避免压盖地图主体）。"""
+    nw = max(6.0, float(default_north_box[2]) - float(default_north_box[0]))
+    nh = max(8.0, float(default_north_box[3]) - float(default_north_box[1]))
+    skip = ("bottom_left",) if scalebar_in_frame else ()
+    all_cands = compute_north_arrow_candidates(map_box, north_w=nw, north_h=nh, skip_corners=())
+    cand_map = dict(all_cands)
+
+    if corner_mode != "auto":
+        return (cand_map.get(corner_mode, default_north_box), corner_mode, 0)
+
+    cands = [c for c in all_cands if c[0] not in skip]
+    if not cands:
+        return (default_north_box, "top_right", 0)
+
+    # 选择检测图层：优先 focus_lyr（若为矢量），否则取地图中首个可见面要素层
+    probe_lyr = focus_lyr if (focus_lyr is not None and getattr(focus_lyr, "isFeatureLayer", False)) else None
+    if probe_lyr is None:
+        for lyr in m.listLayers():
+            if not getattr(lyr, "isFeatureLayer", False) or not bool(getattr(lyr, "visible", True)):
+                continue
+            try:
+                if str(getattr(arcpy.Describe(lyr.dataSource), "shapeType", "")).lower() == "polygon":
+                    probe_lyr = lyr
+                    break
+            except Exception:
+                continue
+
+    if probe_lyr is None:
+        return (cands[0][1], cands[0][0], 0)
+
+    try:
+        cam_ext = mf.camera.getExtent()
+        cam_sr = getattr(cam_ext, "spatialReference", None)
+        fw = max(float(map_box[2]) - float(map_box[0]), 1.0)
+        fh = max(float(map_box[3]) - float(map_box[1]), 1.0)
+        pad_mm = 3.5
+
+        corner_polys: dict[str, tuple[tuple[float, float, float, float], object]] = {}
+        hits: dict[str, int] = {name: 0 for name, _ in cands}
+        for name, box in cands:
+            mx0 = cam_ext.XMin + ((box[0] - pad_mm - map_box[0]) / fw) * cam_ext.width
+            mx1 = cam_ext.XMin + ((box[2] + pad_mm - map_box[0]) / fw) * cam_ext.width
+            my0 = cam_ext.YMin + ((box[1] - pad_mm - map_box[1]) / fh) * cam_ext.height
+            my1 = cam_ext.YMin + ((box[3] + pad_mm - map_box[1]) / fh) * cam_ext.height
+            poly = arcpy.Polygon(
+                arcpy.Array(
+                    [
+                        arcpy.Point(mx0, my0),
+                        arcpy.Point(mx1, my0),
+                        arcpy.Point(mx1, my1),
+                        arcpy.Point(mx0, my1),
+                    ]
+                ),
+                cam_sr,
+            )
+            corner_polys[name] = ((mx0, my0, mx1, my1), poly)
+
+        cursor_kwargs = {"spatial_reference": cam_sr} if cam_sr is not None else {}
+        with arcpy.da.SearchCursor(probe_lyr.dataSource, ["SHAPE@"], **cursor_kwargs) as cur:
+            for idx, (geom,) in enumerate(cur):
+                if geom is None:
+                    continue
+                ge = geom.extent
+                for name, ((cx0, cy0, cx1, cy1), cpoly) in corner_polys.items():
+                    if ge.XMax < cx0 or ge.XMin > cx1 or ge.YMax < cy0 or ge.YMin > cy1:
+                        continue
+                    if not geom.disjoint(cpoly):
+                        hits[name] += 1
+                if idx >= 4000:
+                    break
+
+        for name, box in cands:
+            if hits[name] == 0:
+                return (box, name, 0)
+        best_name, best_box = min(cands, key=lambda item: hits[item[0]])
+        return (best_box, best_name, int(hits[best_name]))
+    except Exception:
+        return (cands[0][1], cands[0][0], 0)
 
 
 def _c(cls_name: str):
@@ -537,7 +929,34 @@ def _apply_graticule_to_frame(mf, m, graticule_mode: str, show_lines: bool) -> d
     }
 
 
-def _ensure_outer_mask(aprx, m, focus_lyr, work_gdb: Path, mask_alpha: float = 70.0) -> tuple[str, str]:
+DEFAULT_PRO_BASEMAP_NAMES = frozenset(
+    {"topographic", "world topographic map", "world hillshade", "地形图", "世界地形图", "世界山体阴影"}
+)
+
+
+def _strip_default_pro_basemaps(m) -> list[str]:
+    """移除 Blank.aprx/createMap 默认注入的 Topographic 底图（仅当已有专题层且名称匹配默认底图，不误删用户底图）。"""
+    lyrs = list(m.listLayers())
+    has_thematic = any(not getattr(l, "isBasemapLayer", False) and not getattr(l, "isGroupLayer", False) for l in lyrs)
+    if not has_thematic:
+        return []
+    removed: list[str] = []
+    for lyr in lyrs:
+        nm = str(getattr(lyr, "name", "") or "")
+        if getattr(lyr, "isBasemapLayer", False) and nm.strip().lower() in DEFAULT_PRO_BASEMAP_NAMES:
+            m.removeLayer(lyr)
+            removed.append(nm)
+    return removed
+
+
+def _ensure_outer_mask(
+    aprx,
+    m,
+    focus_lyr,
+    work_gdb: Path,
+    mask_alpha: float = 70.0,
+    mask_rgb: tuple[int, int, int] = (248, 246, 240),
+) -> tuple[str, str]:
     """在安全工作 GDB 生成研究区外柔雾逆掩膜与外轮廓，绝不污染源数据或 Pro 安装目录。"""
     arcpy.env.overwriteOutput = True
     boundary_fc = str(work_gdb / "editorial_outer_boundary")
@@ -571,7 +990,7 @@ def _ensure_outer_mask(aprx, m, focus_lyr, work_gdb: Path, mask_alpha: float = 7
     mask_lyr.name = "区外淡化蒙版"
     d_mask = mask_lyr.getDefinition("V3")
     r_mask = _c("CIMSimpleRenderer")
-    r_mask.symbol = _poly_sym([_fill(248, 246, 240, mask_alpha)])
+    r_mask.symbol = _poly_sym([_fill(int(mask_rgb[0]), int(mask_rgb[1]), int(mask_rgb[2]), mask_alpha)])
     r_mask.label = "区外淡化蒙版"
     d_mask.renderer = r_mask
     mask_lyr.setDefinition(d_mask)
@@ -580,7 +999,7 @@ def _ensure_outer_mask(aprx, m, focus_lyr, work_gdb: Path, mask_alpha: float = 7
     bnd_lyr.name = "研究区外轮廓"
     d_bnd = bnd_lyr.getDefinition("V3")
     r_bnd = _c("CIMSimpleRenderer")
-    r_bnd.symbol = _poly_sym([_stroke(46, 54, 62, 1.35, 95.0), _stroke(250, 248, 242, 2.5, 55.0)])
+    r_bnd.symbol = _poly_sym([_stroke(46, 54, 62, 1.35, 95.0), _stroke(int(mask_rgb[0]), int(mask_rgb[1]), int(mask_rgb[2]), 2.5, 55.0)])
     r_bnd.label = "研究区边界"
     d_bnd.renderer = r_bnd
     bnd_lyr.setDefinition(d_bnd)
@@ -634,6 +1053,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--layout", default="Layout_A4_Editorial", help="新建布局名称（默认 Layout_A4_Editorial）")
     parser.add_argument("--overwrite-layout", action="store_true", help="若同名布局已存在则先删除再重建（草图迭代免手写删布局脚本）")
     parser.add_argument("--preset", choices=sorted(LAYOUT_PRESETS), default="sidebar_a4_landscape")
+    parser.add_argument("--legend-pos", choices=("right", "bottom"), default=None, help="直白覆盖图例方位：right（图在左、图例在右）或 bottom（图在上、图例在下）")
+    parser.add_argument("--page-size", default=None, help="可选自定义画幅：a4 / a4_portrait / a3 / a3_portrait / 16x9 / WxH（mm，如 180x128）；禁止手写 changePageSize 挪元素")
     parser.add_argument("--title", required=True, help="地图主标题")
     parser.add_argument("--kicker", default="", help="可选：眉标小字（杂志风预设生效）")
     parser.add_argument("--accent-color", default="#924E30", help="可选：杂志风眉标与装饰线强调色（默认 #924E30；同系列多图可按专题切换）")
@@ -642,6 +1063,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scale", default="auto", help="地图比例尺：整数（如 450000）或 auto（默认自动算整齐整数）")
     parser.add_argument("--margin-ratio", type=float, default=0.04, help="auto 比例尺每侧留白比例（默认 0.04，范围 0.0–0.35）")
     parser.add_argument("--outer-mask", action="store_true", help="按 --focus-layer 在安全工作 GDB 生成研究区外柔雾逆掩膜")
+    parser.add_argument("--keep-basemap", action="store_true", help="保留 Pro 默认注入的 Topographic 底图（默认自动清理模板残留默认底图，不影响用户手动加载的底图）")
     parser.add_argument("--work-gdb", default=None, help="可选：逆掩膜等中间成果工作 GDB（默认自动避开 Pro 安装目录）")
     parser.add_argument(
         "--graticule",
@@ -664,6 +1086,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--legend-rename-json", default=None, help="可选：图例重命名 JSON 文件")
     parser.add_argument("--scalebar-lang", choices=("en", "zh"), default="en", help="比例尺单位语言：en(km/m) 或 zh(公里/米)")
     parser.add_argument("--scalebar-style", choices=("alternating", "line", "single"), default="alternating")
+    parser.add_argument(
+        "--north-corner",
+        choices=("auto", "top_right", "top_left", "bottom_right", "bottom_left"),
+        default="auto",
+        help="指北针角落位置：auto（默认自动检测研究区几何并落到无压盖留白角）或手工指定四角",
+    )
     parser.add_argument("--font", default="Microsoft YaHei", help="主字体（默认 Microsoft YaHei）")
     parser.add_argument("--export-draft", default=None, help="可选：构建后直接导出 120 dpi 草图 PNG 路径")
     args = parser.parse_args(argv)
@@ -671,7 +1099,7 @@ def main(argv: list[str] | None = None) -> int:
     if arcpy is None:
         raise RuntimeError("必须使用 ArcGIS Pro 内置 ArcPy Python 运行此脚本")
 
-    preset = LAYOUT_PRESETS[args.preset]
+    preset = build_layout_spec(args.preset, page_size=args.page_size, legend_pos=args.legend_pos)
     proj_path = Path(args.project).expanduser().resolve(strict=True)
     aprx = arcpy.mp.ArcGISProject(str(proj_path))
     try:
@@ -679,6 +1107,10 @@ def main(argv: list[str] | None = None) -> int:
         if len(maps) != 1:
             raise ValueError(f"地图必须唯一：{args.map}；现有：{[m.name for m in aprx.listMaps()]}")
         m = maps[0]
+
+        # 自动清理 Pro Blank.aprx 默认注入的 Topographic 底图（不误删用户主动加载的在线底图）
+        if not args.keep_basemap:
+            _strip_default_pro_basemaps(m)
 
         # 开启 Maplex 引擎 + 预设对应的洁净地图背景
         mcim = m.getDefinition("V3")
@@ -703,7 +1135,8 @@ def main(argv: list[str] | None = None) -> int:
             used_work_gdb = vector_symbols.ensure_safe_work_gdb(
                 aprx, proj_path, Path(args.work_gdb) if args.work_gdb else None
             )
-            _ensure_outer_mask(aprx, m, focus_lyr, used_work_gdb)
+            mask_rgb = (255, 255, 255) if preset["style_family"] == "journal" else (248, 246, 240)
+            _ensure_outer_mask(aprx, m, focus_lyr, used_work_gdb, mask_rgb=mask_rgb)
 
         if args.label_layer:
             lbl_lyrs = [l for l in m.listLayers() if l.name == args.label_layer]
@@ -785,11 +1218,35 @@ def main(argv: list[str] | None = None) -> int:
         eff_grat_mode = str(preset["default_graticule"]) if args.graticule == "preset" else args.graticule
         grat_res = _apply_graticule_to_frame(mf, m, eff_grat_mode, show_lines=not args.no_graticule_lines)
 
-        # 3. 柔和深炭灰指北针（自动排查并消除 CIMCharacterMarker 重影）
+        # 3. 柔和深炭灰指北针（自动检测无压盖留白角 + 消除 CIMCharacterMarker 重影；全满幅时自动加浅白衬底）
+        north_box_chosen, north_corner_chosen, north_hits = _choose_north_arrow_box(
+            mf,
+            m,
+            map_box,
+            preset["north_box"],
+            focus_lyr,
+            corner_mode=args.north_corner,
+            scalebar_in_frame=bool(preset["scalebar_in_frame"]),
+        )
         na_styles = aprx.listStyleItems("ArcGIS 2D", "NORTH_ARROW")
         if na_styles:
+            if north_hits > 0:
+                _add_rect(
+                    aprx,
+                    lyt,
+                    (
+                        north_box_chosen[0] - 2.0,
+                        north_box_chosen[1] - 1.5,
+                        north_box_chosen[2] + 2.0,
+                        north_box_chosen[3] + 1.5,
+                    ),
+                    fill_rgba=(255, 255, 255, 86.0),
+                    stroke_rgba=(202, 208, 216, 75.0),
+                    stroke_w=0.4,
+                    name="NorthArrowBackdrop",
+                )
             na_chosen = next((s for s in na_styles if any(k in s.name for k in ("北 1", "North 1", "1"))), na_styles[0])
-            na_el = lyt.createMapSurroundElement(_rect_geom(preset["north_box"]), "NORTH_ARROW", mf, na_chosen, "NorthArrow")
+            na_el = lyt.createMapSurroundElement(_rect_geom(north_box_chosen), "NORTH_ARROW", mf, na_chosen, "NorthArrow")
             nacim = na_el.getDefinition("V3")
             _fix_north_arrow_cim(nacim, (50, 58, 68))
             na_el.setDefinition(nacim)
@@ -886,12 +1343,17 @@ def main(argv: list[str] | None = None) -> int:
             sb_backdrop_el.elementWidth = bw + sb_backdrop_pad
             sb_backdrop_el.elementHeight = max(bh + 3.2, 8.6)
 
-        # 7. 底部克制元信息落款（杂志预设默认展示，学术预设仅在用户显式传 --meta 时添加）
+        # 7. 底部克制元信息落款（杂志预设默认展示并按卡片宽度自动折行防冲出，学术预设仅在显式传 --meta 时添加）
         scale_int = int(round(float(mf.camera.scale)))
         sr_name = getattr(m.spatialReference, "name", "") or "未声明"
         if preset["meta_xy"] is not None:
             default_meta = f"比例尺  1 : {scale_int:,}\n坐标系  {sr_name}"
-            meta_text = args.meta.replace("\\n", "\n").strip() if args.meta.strip() else default_meta
+            meta_raw = args.meta.replace("\\n", "\n").strip() if args.meta.strip() else default_meta
+            if preset["card_box"] is not None:
+                avail_meta_w = float(preset["card_box"][2]) - float(preset["meta_xy"][0]) - 4.0
+                meta_text = wrap_meta_text(meta_raw, avail_meta_w, font_size_pt=6.8)
+            else:
+                meta_text = meta_raw
             _add_text(
                 aprx,
                 lyt,
@@ -905,11 +1367,13 @@ def main(argv: list[str] | None = None) -> int:
                 name="MetaText",
             )
         elif args.meta.strip():
+            avail_meta_w = float(map_box[2]) - float(map_box[0])
+            meta_text = wrap_meta_text(args.meta, avail_meta_w, font_size_pt=6.8)
             _add_text(
                 aprx,
                 lyt,
                 (map_box[0], 7.5),
-                args.meta.replace("\\n", "\n").strip(),
+                meta_text,
                 6.8,
                 (104, 110, 118, 100.0),
                 bold=False,
@@ -936,8 +1400,12 @@ def main(argv: list[str] | None = None) -> int:
                     "layout": lyt.name,
                     "preset": args.preset,
                     "style_family": preset["style_family"],
+                    "legend_pos": preset["legend_pos"],
+                    "page_mm": [preset["page_w"], preset["page_h"]],
                     "map_scale": scale_int,
                     "work_gdb": str(used_work_gdb) if used_work_gdb else None,
+                    "north_corner": north_corner_chosen,
+                    "north_hits": north_hits,
                     "graticule": grat_res,
                     "legend": leg_res,
                     "scalebar": sb_res,

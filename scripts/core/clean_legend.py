@@ -45,7 +45,72 @@ RAW_RANGE_RE = re.compile(
     re.IGNORECASE,
 )
 RAW_DECIMALS_RE = re.compile(r"\d+\.\d{4,}")
+MESSY_DECIMALS_RE = re.compile(r"\d+\.\d{3,}")
+RAW_PRO_DECIMAL_RANGE_RE = re.compile(r"^\s*[+-]?\d+\.\d+\s*-\s*[+-]?\d+\.\d+\s*$")
 TECH_SUFFIX_RE = re.compile(r"\.(?:shp|tif|tiff|img|gdb|lyrx)$", re.IGNORECASE)
+
+
+def needs_range_cleanup(label: str | None) -> bool:
+    """仅当分级标签为空或含 ArcGIS Pro 野生多小数（如 0.000000 - 12.345678）时才重写，绝不覆盖干净的手写整数区间（如 6–28）。"""
+    text = (label or "").strip()
+    if not text:
+        return True
+    if MESSY_DECIMALS_RE.search(text):
+        return True
+    if RAW_PRO_DECIMAL_RANGE_RE.match(text):
+        return True
+    return False
+
+
+def compute_balanced_column_breaks(item_weights: list[int], col_count: int) -> tuple[set[int], list[int]]:
+    """按每项视觉行数权重将顺序图例切分为 col_count 栏，最小化最高栏高度。
+
+    返回 (new_column_indices, manual_columns_1based)：
+    - new_column_indices: 需要设 it.newColumn=True 的 0-based 起始下标集合（不含 0）；
+    - manual_columns_1based: 每项对应的 1-based 栏号（用于 it.manualColumn）。
+    """
+    n = len(item_weights)
+    if n == 0:
+        return (set(), [])
+    eff_cols = max(1, min(int(col_count), n))
+    if eff_cols <= 1:
+        return (set(), [1] * n)
+
+    weights = [max(1, int(w)) for w in item_weights]
+    prefix = [0]
+    for w in weights:
+        prefix.append(prefix[-1] + w)
+
+    # 动态规划：先最小化最高栏高，平手时最小化各栏高度平方和（避免出现 [6,1,4] 而不选更均衡的 [6,3,2]）
+    inf_pair = (10**9, 10**12)
+    dp = [[inf_pair] * (n + 1) for _ in range(eff_cols + 1)]
+    split = [[0] * (n + 1) for _ in range(eff_cols + 1)]
+    dp[0][0] = (0, 0)
+    for c in range(1, eff_cols + 1):
+        for i in range(c, n + 1):
+            for k in range(c - 1, i):
+                seg = prefix[i] - prefix[k]
+                prev_max, prev_sq = dp[c - 1][k]
+                cost = (max(prev_max, seg), prev_sq + seg * seg)
+                if cost < dp[c][i]:
+                    dp[c][i] = cost
+                    split[c][i] = k
+
+    starts: list[int] = []
+    cur_i = n
+    for c in range(eff_cols, 1, -1):
+        k = split[c][cur_i]
+        starts.append(k)
+        cur_i = k
+    break_set = set(starts)
+
+    col_nums: list[int] = []
+    cur_col = 1
+    for idx in range(n):
+        if idx in break_set:
+            cur_col += 1
+        col_nums.append(cur_col)
+    return (break_set, col_nums)
 
 
 def is_noise_layer_name(name: str) -> bool:
@@ -197,13 +262,26 @@ def _line_ref(stroke_rgba: tuple[int, int, int, float], width: float):
     return ref
 
 
+def _is_small_point_renderer(rend, threshold_pt: float = 5.0) -> bool:
+    """判断单符号点图层标记尺寸是否偏小（< threshold_pt），以便在图例中自动 scaleToPatch 放大可读性而不改地图点大小。"""
+    sym = getattr(getattr(rend, "symbol", None), "symbol", None)
+    if sym is None or "Point" not in type(sym).__name__:
+        return False
+    sizes: list[float] = []
+    for sl in getattr(sym, "symbolLayers", None) or []:
+        sz = getattr(sl, "size", None)
+        if isinstance(sz, (int, float)) and sz > 0:
+            sizes.append(float(sz))
+    return bool(sizes) and max(sizes) < threshold_pt
+
+
 def _clean_layer_renderer_labels(
     lyr,
     layer_name: str,
     rename_map: dict[str, str] | None = None,
     format_decimals: bool = True,
-) -> tuple[str, str]:
-    """规范图层自身渲染器标签，并返回 (渲染模式 'simple'|'multi'|'stretch', 最终展示名)。"""
+) -> tuple[str, str, int]:
+    """规范图层自身渲染器标签，并返回 (渲染模式 'simple'|'simple_small_point'|'multi'|'stretch', 最终展示名, 预估视觉行数权重)。"""
     d = lyr.getDefinition("V3")
     rend = getattr(d, "renderer", None)
     if rend is not None:
@@ -214,49 +292,65 @@ def _clean_layer_renderer_labels(
             if getattr(rend, "label", "") != eff_label:
                 rend.label = eff_label
                 lyr.setDefinition(d)
-            return ("simple", eff_label)
-        if rtype == "CIMClassBreaksRenderer" and format_decimals:
+            mode_tag = "simple_small_point" if _is_small_point_renderer(rend) else "simple"
+            return (mode_tag, eff_label, 1)
+        if rtype == "CIMClassBreaksRenderer":
             breaks = getattr(rend, "breaks", None) or []
+            if format_decimals:
+                uppers = [float(b.upperBound) for b in breaks if hasattr(b, "upperBound")]
+                min_b = getattr(rend, "minimumBreak", None)
+                all_vals = ([float(min_b)] if isinstance(min_b, (int, float)) else []) + uppers
+                dec = choose_range_decimals(all_vals)
+                prev = float(min_b) if isinstance(min_b, (int, float)) else None
+                changed = False
+                for idx, br in enumerate(breaks):
+                    lbl = str(getattr(br, "label", "") or "")
+                    if needs_range_cleanup(lbl):
+                        hi = float(br.upperBound)
+                        br.label = format_break_label(prev, hi, decimals=dec, is_first=(idx == 0))
+                        changed = True
+                    prev = float(br.upperBound)
+                if changed:
+                    lyr.setDefinition(d)
+            return ("multi", sanitize_display_name(layer_name, rename_map), 1 + max(len(breaks), 2))
+        groups = getattr(rend, "groups", None) or []
+        n_cls = sum(len(getattr(g, "classes", None) or []) for g in groups)
+        return ("multi", sanitize_display_name(layer_name, rename_map), 1 + max(n_cls, 2))
+
+    # 栅格色带检查（区分连续拉伸 stretch 与离散分级 classify）
+    colz = getattr(d, "colorizer", None)
+    colz_type = type(colz).__name__ if colz is not None else ""
+    if colz_type == "CIMRasterStretchColorizer":
+        return ("stretch", sanitize_display_name(layer_name, rename_map), 5)
+    if colz_type == "CIMRasterUniqueValueColorizer":
+        groups = getattr(colz, "groups", None) or []
+        n_cls = sum(
+            1
+            for g in groups
+            for c in (getattr(g, "classes", None) or [])
+            if getattr(c, "visible", True)
+        )
+        return ("multi", sanitize_display_name(layer_name, rename_map), 1 + max(n_cls, 2))
+    if colz_type == "CIMRasterClassifyColorizer":
+        breaks = getattr(colz, "classBreaks", None) or []
+        if format_decimals:
             uppers = [float(b.upperBound) for b in breaks if hasattr(b, "upperBound")]
-            min_b = getattr(rend, "minimumBreak", None)
+            min_b = getattr(colz, "minimumBreak", None)
             all_vals = ([float(min_b)] if isinstance(min_b, (int, float)) else []) + uppers
             dec = choose_range_decimals(all_vals)
             prev = float(min_b) if isinstance(min_b, (int, float)) else None
             changed = False
             for idx, br in enumerate(breaks):
                 lbl = str(getattr(br, "label", "") or "")
-                if RAW_RANGE_RE.match(lbl) or not lbl:
+                if needs_range_cleanup(lbl):
                     hi = float(br.upperBound)
                     br.label = format_break_label(prev, hi, decimals=dec, is_first=(idx == 0))
                     changed = True
                 prev = float(br.upperBound)
             if changed:
                 lyr.setDefinition(d)
-        return ("multi", sanitize_display_name(layer_name, rename_map))
-
-    # 栅格色带检查（区分连续拉伸 stretch 与离散分级 classify）
-    colz = getattr(d, "colorizer", None)
-    colz_type = type(colz).__name__ if colz is not None else ""
-    if colz_type == "CIMRasterStretchColorizer":
-        return ("stretch", sanitize_display_name(layer_name, rename_map))
-    if colz_type == "CIMRasterClassifyColorizer" and format_decimals:
-        breaks = getattr(colz, "classBreaks", None) or []
-        uppers = [float(b.upperBound) for b in breaks if hasattr(b, "upperBound")]
-        min_b = getattr(colz, "minimumBreak", None)
-        all_vals = ([float(min_b)] if isinstance(min_b, (int, float)) else []) + uppers
-        dec = choose_range_decimals(all_vals)
-        prev = float(min_b) if isinstance(min_b, (int, float)) else None
-        changed = False
-        for idx, br in enumerate(breaks):
-            lbl = str(getattr(br, "label", "") or "")
-            if RAW_RANGE_RE.match(lbl) or not lbl:
-                hi = float(br.upperBound)
-                br.label = format_break_label(prev, hi, decimals=dec, is_first=(idx == 0))
-                changed = True
-            prev = float(br.upperBound)
-        if changed:
-            lyr.setDefinition(d)
-    return ("multi", sanitize_display_name(layer_name, rename_map))
+        return ("multi", sanitize_display_name(layer_name, rename_map), 1 + max(len(breaks), 2))
+    return ("multi", sanitize_display_name(layer_name, rename_map), 3)
 
 
 def polish_legend_on_layout(
@@ -278,8 +372,8 @@ def polish_legend_on_layout(
     title_size_pt: float = 9.6,
     layer_name_size_pt: float = 8.5,
     label_size_pt: float = 8.2,
-    patch_width_pt: float = 12.5,
-    patch_height_pt: float = 4.8,
+    patch_width_pt: float = 14.0,
+    patch_height_pt: float = 7.2,
     card_bg: bool = False,
     columns: int = 1,
     max_height_mm: float | None = None,
@@ -300,6 +394,7 @@ def polish_legend_on_layout(
     keep_names: list[str] = []
     dropped: list[dict[str, str]] = []
     layer_modes: dict[str, str] = {}
+    layer_weights: dict[str, int] = {}
 
     for lyr in m.listLayers():
         if lyr.isGroupLayer:
@@ -320,13 +415,14 @@ def polish_legend_on_layout(
                 dropped.append({"name": lname, "reason": "noise_layer"})
                 continue
 
-        mode, display_name = _clean_layer_renderer_labels(lyr, lname, rename_map, format_decimals=format_decimals)
+        mode, display_name, row_weight = _clean_layer_renderer_labels(lyr, lname, rename_map, format_decimals=format_decimals)
         # 如果用户指定了映射重命名且为多类/连续栅格图层，同步更新图层名使图例小标题自然
         if mode in ("multi", "stretch") and display_name and display_name != lname:
             lyr.name = display_name
             layers_by_name[display_name] = lyr
             lname = display_name
         layer_modes[lname] = mode
+        layer_weights[lname] = row_weight
         keep_names.append(lname)
 
     if order_layers:
@@ -356,6 +452,17 @@ def polish_legend_on_layout(
         if item.name not in keep_set:
             leg_el.removeItem(item)
 
+    # 3.5 若指定了 order_layers，必须在写 CIM newColumn/manualColumn 之前先用原生 moveItem 固化顺序
+    # （Pro 3.7 实测：在 setDefinition 后调 moveItem 会把各图例项的 newColumn/manualColumn 冲回第 1 栏！）
+    if order_layers and hasattr(leg_el, "moveItem") and len(keep_names) >= 2:
+        for target_nm in reversed(keep_names):
+            cur_items = list(leg_el.items)
+            if not cur_items or cur_items[0].name == target_nm:
+                continue
+            target_obj = next((x for x in cur_items if x.name == target_nm), None)
+            if target_obj is not None:
+                leg_el.moveItem(cur_items[0], target_obj, "BEFORE")
+
     # 4. 精细化设置 CIMLegend 与每个 CIMLegendItem
     lcim = leg_el.getDefinition("V3")
     lcim.autoAdd = False
@@ -363,13 +470,20 @@ def polish_legend_on_layout(
     lcim.showTitle = bool(title.strip())
     lcim.title = title.strip()
     lcim.titleSymbol = _text_sym(font_family, title_size_pt, (40, 46, 53), bold=True)
-    lcim.titleGap = 3.5
-    lcim.itemGap = 2.6
-    lcim.groupGap = 4.2
-    lcim.columnGap = 6.0
     col_count = max(1, int(columns))
+    lcim.titleGap = 2.4 if col_count > 1 else 3.5
+    lcim.itemGap = 1.8 if col_count > 1 else 2.6
+    lcim.groupGap = 2.8 if col_count > 1 else 4.2
+    if hasattr(lcim, "horizontalItemGap"):
+        lcim.horizontalItemGap = 14.0 if col_count > 1 else 6.0
     lcim.columns = col_count
-    lcim.fittingStrategy = "ManualColumns" if col_count > 1 else "AdjustFrame"
+    # Pro 3.7 实测铁律：多栏必须配 fittingStrategy="AdjustFrame" + it.newColumn=True + it.manualColumn=-1，
+    # ManualColumns 模式在 setDefinition 时会把 manualColumn 重置回 0 导致退化为单栏
+    lcim.fittingStrategy = "AdjustFrame"
+    if hasattr(lcim, "balanceColumns"):
+        lcim.balanceColumns = False
+    if hasattr(lcim, "makeColumnsSameWidth"):
+        lcim.makeColumnsSameWidth = False
 
     if card_bg:
         lcim.graphicFrame.backgroundSymbol = _poly_ref((253, 252, 249, 92.0))
@@ -384,6 +498,7 @@ def polish_legend_on_layout(
 
     by_name = {it.name: it for it in lcim.items if it.name in keep_set}
     rebuilt = []
+    rebuilt_weights: list[int] = []
     for nm in keep_names:
         it = by_name.get(nm)
         if it is None:
@@ -391,8 +506,11 @@ def polish_legend_on_layout(
         mode = layer_modes.get(nm, "multi")
         it.showHeading = False
         it.showLabels = True
-        if hasattr(it, "placeInNewColumn"):
-            it.placeInNewColumn = False
+        if hasattr(it, "newColumn"):
+            it.newColumn = False
+        if hasattr(it, "manualColumn"):
+            # Pro 3.7 实测：-1 表示按 it.newColumn 自动分栏，避免与 manualColumn 冲突
+            it.manualColumn = -1
         if mode == "stretch":
             # ArcGIS Pro 3.x 实测铁律：连续拉伸栅格图例项必须保持 patchWidth=0, patchHeight=0，否则色带条彻底消失
             it.showLayerName = True
@@ -402,6 +520,14 @@ def polish_legend_on_layout(
                 it.scaleToPatch = False
             it.layerNameSymbol = _text_sym(font_family, layer_name_size_pt, (44, 50, 57), bold=True)
             it.labelSymbol = _text_sym(font_family, max(label_size_pt - 0.5, 7.0), (64, 70, 77), bold=False)
+        elif mode == "simple_small_point":
+            # 密集 POI 微点（<5 pt）在图例中自动 scaleToPatch 放大至 6.5 pt 保证可读性，不改地图真实点径
+            it.patchWidth = 6.5
+            it.patchHeight = 6.5
+            if hasattr(it, "scaleToPatch"):
+                it.scaleToPatch = True
+            it.showLayerName = False
+            it.labelSymbol = _text_sym(font_family, label_size_pt, (46, 52, 59), bold=False)
         elif mode == "simple":
             it.patchWidth = float(patch_width_pt)
             it.patchHeight = float(patch_height_pt)
@@ -411,34 +537,41 @@ def polish_legend_on_layout(
             it.patchWidth = float(patch_width_pt)
             it.patchHeight = float(patch_height_pt)
             it.showLayerName = True
+            # 多类/分级图例项默认整组保持在同一栏，避免把分级标题与首级留在左栏、其余级别劈到右栏
+            if hasattr(it, "keepTogetherOption"):
+                it.keepTogetherOption = "All"
             it.layerNameSymbol = _text_sym(font_family, layer_name_size_pt, (44, 50, 57), bold=True)
             it.labelSymbol = _text_sym(font_family, max(label_size_pt - 0.3, 7.0), (64, 70, 77), bold=False)
         rebuilt.append(it)
-    if col_count > 1 and len(rebuilt) >= col_count:
-        step = len(rebuilt) / float(col_count)
-        break_indices = {int(round(step * c)) for c in range(1, col_count)}
+        rebuilt_weights.append(layer_weights.get(nm, 1))
+    if col_count > 1 and len(rebuilt) >= 2:
+        # Pro 3.7 实测：AdjustFrame + it.newColumn (bool) + it.manualColumn = -1 按视觉行数权重均衡切栏
+        eff_cols = max(1, min(col_count, len(rebuilt)))
+        lcim.columns = eff_cols
+        break_indices, _col_nums = compute_balanced_column_breaks(rebuilt_weights, eff_cols)
         for idx, it in enumerate(rebuilt):
-            if idx in break_indices and hasattr(it, "placeInNewColumn"):
-                it.placeInNewColumn = True
+            if hasattr(it, "newColumn"):
+                it.newColumn = idx in break_indices
+            if hasattr(it, "manualColumn"):
+                it.manualColumn = -1
+    elif col_count > 1 and len(rebuilt) <= 1:
+        lcim.columns = 1
     lcim.items = rebuilt
     leg_el.setDefinition(lcim)
 
-    # 若指定了 order_layers，使用原生 moveItem 二次固化顺序（防 Pro 3.7 忽略 CIM items 重排）
-    if order_layers and hasattr(leg_el, "moveItem") and len(keep_names) >= 2:
-        for target_nm in reversed(keep_names):
-            cur_items = list(leg_el.items)
-            if not cur_items or cur_items[0].name == target_nm:
-                continue
-            target_obj = next((x for x in cur_items if x.name == target_nm), None)
-            if target_obj is not None:
-                leg_el.moveItem(cur_items[0], target_obj, "BEFORE")
-
-    if col_count > 1 and box_mm is not None:
+    if box_mm is not None:
         bx1, by1, bx2, by2 = box_mm
-        leg_el.elementPositionX = bx1
-        leg_el.elementPositionY = by2
-        leg_el.elementWidth = max(bx2 - bx1, 20.0)
-        leg_el.elementHeight = max(by2 - by1, 15.0)
+        box_w = max(bx2 - bx1, 20.0)
+        box_h = max(by2 - by1, 15.0)
+        cur_w = float(getattr(leg_el, "elementWidth", box_w) or box_w)
+        cur_h = float(getattr(leg_el, "elementHeight", box_h) or box_h)
+        # 底部独立卡片图例若实际宽度明显窄于底栏框，自动水平居中于底栏下方，避免大片右侧留白
+        if card_bg and col_count > 1 and box_w >= 160.0 and cur_w < box_w - 10.0:
+            leg_el.elementPositionX = round(bx1 + (box_w - cur_w) / 2.0, 2)
+            leg_el.elementPositionY = round(min(by2, by1 + (box_h + cur_h) / 2.0), 2)
+        elif col_count > 1:
+            leg_el.elementPositionX = bx1
+            leg_el.elementPositionY = by2
 
     # 二次锁死自动同步并原生兜底移除，确保重开工程绝对零复活
     for sync_attr in ("syncNewLayer", "syncLayerOrder", "syncLayerVisibility"):
@@ -448,19 +581,32 @@ def polish_legend_on_layout(
         if item.name not in keep_set:
             leg_el.removeItem(item)
 
-    # 5. 可选防超高：超过 max_height_mm 自动收紧间距或切 2 列
-    if col_count == 1 and max_height_mm is not None and float(leg_el.elementHeight) > max_height_mm:
+    # 5. 可选防超高：超过 max_height_mm 或溢出时自动收紧间距并按权重切 2 栏（AdjustFrame + newColumn）
+    if col_count == 1 and max_height_mm is not None and (
+        float(leg_el.elementHeight) > max_height_mm or bool(getattr(leg_el, "isOverflowing", False))
+    ):
         lcim2 = leg_el.getDefinition("V3")
         lcim2.autoAdd = False
         lcim2.itemGap = 1.8
         lcim2.columns = 2
-        lcim2.fittingStrategy = "ManualColumns"
+        lcim2.fittingStrategy = "AdjustFrame"
+        if hasattr(lcim2, "horizontalItemGap"):
+            lcim2.horizontalItemGap = 12.0
+        if hasattr(lcim2, "balanceColumns"):
+            lcim2.balanceColumns = False
         items2 = list(getattr(lcim2, "items", None) or [])
-        if len(items2) >= 2 and hasattr(items2[len(items2) // 2], "placeInNewColumn"):
-            items2[len(items2) // 2].placeInNewColumn = True
+        if len(items2) >= 2:
+            w2 = [layer_weights.get(it.name, 1) for it in items2]
+            b2, _c2 = compute_balanced_column_breaks(w2, 2)
+            for idx, it in enumerate(items2):
+                if hasattr(it, "newColumn"):
+                    it.newColumn = idx in b2
+                if hasattr(it, "manualColumn"):
+                    it.manualColumn = -1
         leg_el.setDefinition(lcim2)
-        if hasattr(leg_el, "syncNewLayer"):
-            leg_el.syncNewLayer = False
+        for sync_attr in ("syncNewLayer", "syncLayerOrder", "syncLayerVisibility"):
+            if hasattr(leg_el, sync_attr):
+                setattr(leg_el, sync_attr, False)
 
     rb = leg_el.getDefinition("V3")
     return {
@@ -469,12 +615,16 @@ def polish_legend_on_layout(
         "show_title": bool(rb.showTitle),
         "sync_new_layer": bool(getattr(leg_el, "syncNewLayer", False)),
         "auto_add": bool(getattr(rb, "autoAdd", False)),
+        "is_overflowing": bool(getattr(leg_el, "isOverflowing", False)),
+        "columns": int(getattr(rb, "columns", 1) or 1),
         "kept_items": [
             {
                 "name": it.name,
                 "mode": layer_modes.get(it.name, "multi"),
                 "showLayerName": bool(getattr(it, "showLayerName", False)),
                 "showLabels": bool(getattr(it, "showLabels", False)),
+                "newColumn": bool(getattr(it, "newColumn", False)),
+                "manualColumn": int(getattr(it, "manualColumn", -1)),
             }
             for it in rb.items
         ],

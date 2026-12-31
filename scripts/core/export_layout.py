@@ -73,16 +73,50 @@ def _boxes_overlap(a: tuple[float, float, float, float], b: tuple[float, float, 
     return ox > tol and oy > tol
 
 
+def _layer_geom_kind(lyr, lyr_cim=None) -> str:
+    """判断可见矢量图层几何类型（point / polyline / hollow_polygon / polygon / ''），用于检测被不透明栅格压盖。"""
+    st = str(getattr(lyr, "shapeType", "") or "").lower()
+    sym = None
+    if lyr_cim is not None:
+        rend = getattr(lyr_cim, "renderer", None)
+        sym = getattr(getattr(rend, "symbol", None), "symbol", None)
+        if not st and sym is not None:
+            sname = type(sym).__name__
+            if "Point" in sname:
+                st = "point"
+            elif "Line" in sname:
+                st = "polyline"
+            elif "Polygon" in sname:
+                st = "polygon"
+    if not st and arcpy is not None and getattr(lyr, "dataSource", None):
+        try:
+            st = str(getattr(arcpy.Describe(lyr.dataSource), "shapeType", "") or "").lower()
+        except Exception:
+            st = ""
+    if "point" in st:
+        return "point"
+    if "line" in st:
+        return "polyline"
+    if "polygon" in st:
+        if sym is not None:
+            slayers = list(getattr(sym, "symbolLayers", None) or [])
+            if slayers and not any("Fill" in type(sl).__name__ and getattr(sl, "enable", True) for sl in slayers):
+                return "hollow_polygon"
+        return "polygon"
+    return ""
+
+
 def _collect_layout_preflight(layout) -> dict:
     frames = layout.listElements("MAPFRAME_ELEMENT")
     texts = layout.listElements("TEXT_ELEMENT")
     legends = layout.listElements("LEGEND_ELEMENT")
     scalebars = layout.listElements("MAPSURROUND_ELEMENT")
+    graphics = layout.listElements("GRAPHIC_ELEMENT")
 
     has_cjk_text = any(CJK_RE.search(getattr(t, "text", "") or "") for t in texts)
     carto_issues: list[str] = []
 
-    # 收集所有图层引用、主图框宽度与地图框包围盒，供图例、比例尺占比与标题压框核查
+    # 收集所有图层引用、主图框宽度、地图框包围盒，并排查“不透明栅格压住可见矢量点/线/空心边界”
     layer_by_name = {}
     frame_widths: list[float] = []
     frame_boxes: list[tuple[str, tuple[float, float, float, float]]] = []
@@ -98,8 +132,29 @@ def _collect_layout_preflight(layout) -> dict:
         if fbox:
             frame_boxes.append((frame.name, fbox))
         if frame.map:
+            top_opaque_raster: tuple[str, float] | None = None
             for lyr in frame.map.listLayers():
                 layer_by_name[lyr.name] = lyr
+                if getattr(lyr, "isGroupLayer", False) or not bool(getattr(lyr, "visible", True)):
+                    continue
+                if getattr(lyr, "isRasterLayer", False):
+                    trans = float(getattr(lyr, "transparency", 0.0) or 0.0)
+                    if trans < 10.0 and top_opaque_raster is None:
+                        top_opaque_raster = (lyr.name, trans)
+                elif getattr(lyr, "isFeatureLayer", False) and top_opaque_raster is not None:
+                    l_lower = (lyr.name or "").lower()
+                    if any(kw in l_lower for kw in NOISE_LEGEND_KEYWORDS):
+                        continue
+                    try:
+                        lcim_v = lyr.getDefinition("V3")
+                    except Exception:
+                        lcim_v = None
+                    gkind = _layer_geom_kind(lyr, lcim_v)
+                    if gkind in ("point", "polyline", "hollow_polygon"):
+                        carto_issues.append(
+                            f"不透明栅格层 '{top_opaque_raster[0]}'（透明度 {top_opaque_raster[1]:.0f}%）"
+                            f"位于可见矢量层 '{lyr.name}' 上方，将遮盖点/线或边界要素（请把矢量移至栅格上方）"
+                        )
     primary_frame_w = max(frame_widths) if frame_widths else None
 
     north_arrows = []
@@ -147,11 +202,17 @@ def _collect_layout_preflight(layout) -> dict:
             if box:
                 placed_boxes.append((f"比例尺:{elem.name}", box))
 
+    overflow_legends: list[str] = []
     for leg in legends:
         try:
             lcim = leg.getDefinition("V3")
         except Exception:
             lcim = None
+        if bool(getattr(leg, "isOverflowing", False)):
+            overflow_legends.append(leg.name)
+            carto_issues.append(
+                f"图例 {leg.name} 内容溢出边界框（isOverflowing=True，部分图例项被裁切，请调大框高、改用 --legend-pos right 或增加均衡分栏）"
+            )
         box = _elem_box(leg, lcim)
         if box:
             placed_boxes.append((f"图例:{leg.name}", box))
@@ -171,10 +232,23 @@ def _collect_layout_preflight(layout) -> dict:
                     try:
                         lyr_cim = lyr_obj.getDefinition("V3")
                         rend = getattr(lyr_cim, "renderer", None)
-                        if rend is not None and type(rend).__name__ == "CIMSimpleRenderer":
+                        rtype = type(rend).__name__ if rend is not None else ""
+                        if rtype == "CIMSimpleRenderer":
                             if bool(getattr(it, "showLayerName", False)) and not bool(getattr(it, "showLabels", True)):
                                 carto_issues.append(
                                     f"图例单符号项 '{iname}' 处于文字在上/图标在下错位模式（请设 showLayerName=False, showLabels=True）"
+                                )
+                        if rtype == "CIMClassBreaksRenderer":
+                            ntype = str(getattr(rend, "normalizationType", "") or "")
+                            nfield = str(getattr(rend, "normalizationField", "") or "").strip()
+                            if ntype == "Field" and not nfield:
+                                carto_issues.append(
+                                    f"分级面图层 '{iname}' 归一化失效（normalizationType='Field' 但 normalizationField 为空，要素将渲染成全白！请设 normalizationType='Nothing' 或改用 classify_vector.py）"
+                                )
+                            vei = getattr(rend, "valueExpressionInfo", None)
+                            if vei is not None and not str(getattr(vei, "expression", "") or "").strip():
+                                carto_issues.append(
+                                    f"分级面图层 '{iname}' 含非空但表达式为空的 valueExpressionInfo（Pro 3.7 会将全部要素渲染成全白！请设 valueExpressionInfo=None 或改用 classify_vector.py）"
                                 )
                         for br in getattr(rend, "breaks", None) or []:
                             lbl = str(getattr(br, "label", "") or "")
@@ -203,12 +277,28 @@ def _collect_layout_preflight(layout) -> dict:
                     except Exception:
                         pass
 
-    # 标题 / 副标题 / 眉标与地图框防压盖检测
+    # 收集信息卡片包围盒，用于检测 PointText（如 MetaText）越出卡片右/下边界
+    info_card_boxes: list[tuple[str, tuple[float, float, float, float]]] = []
+    for gr in graphics:
+        gname = str(getattr(gr, "name", "") or "")
+        if gname == "InfoCard" or "infocard" in gname.lower():
+            try:
+                gcim = gr.getDefinition("V3")
+            except Exception:
+                gcim = None
+            gbox = _elem_box(gr, gcim)
+            if gbox:
+                info_card_boxes.append((gname, gbox))
+
+    page_w = getattr(layout, "pageWidth", None)
+    page_h = getattr(layout, "pageHeight", None)
+
+    # 全部文本元素：标题/眉标防压地图框 + 全部文本（含 PointText MetaText）页面越界与信息卡片越界检测
     title_name_markers = ("title", "subtitle", "kicker", "标题", "副标题", "眉标")
     for txt in texts:
-        tname = str(getattr(txt, "name", "") or "")
-        if not any(mk in tname.lower() for mk in title_name_markers):
+        if not (getattr(txt, "text", "") or "").strip():
             continue
+        tname = str(getattr(txt, "name", "") or "")
         try:
             tcim = txt.getDefinition("V3")
         except Exception:
@@ -216,13 +306,21 @@ def _collect_layout_preflight(layout) -> dict:
         tbox = _elem_box(txt, tcim)
         if tbox is None:
             continue
-        for fname, fbox in frame_boxes:
-            if _boxes_overlap(tbox, fbox, tol=0.8):
-                carto_issues.append(f"标题元素压盖地图框：{tname} 与 {fname}")
+        if any(mk in tname.lower() for mk in title_name_markers):
+            for fname, fbox in frame_boxes:
+                if _boxes_overlap(tbox, fbox, tol=0.8):
+                    carto_issues.append(f"标题元素压盖地图框：{tname} 与 {fname}")
+        if isinstance(page_w, (int, float)) and isinstance(page_h, (int, float)):
+            if tbox[0] < -0.5 or tbox[1] < -0.5 or tbox[2] > page_w + 0.5 or tbox[3] > page_h + 0.5:
+                carto_issues.append(f"文本越出页面边界：{tname}（{[round(v, 1) for v in tbox]}）")
+        for cname, cbox in info_card_boxes:
+            if cbox[0] - 0.5 <= tbox[0] <= cbox[2] - 2.0 and cbox[1] - 0.5 <= tbox[3] <= cbox[3] + 0.5:
+                if tbox[2] > cbox[2] + 0.5 or tbox[1] < cbox[1] - 0.5:
+                    carto_issues.append(
+                        f"文本越出信息卡片边界：{tname}（{[round(v, 1) for v in tbox]} 超出 {cname} {[round(v, 1) for v in cbox]}，请缩短或换行）"
+                    )
 
     # 页面越界与关键元素两两碰撞检测
-    page_w = getattr(layout, "pageWidth", None)
-    page_h = getattr(layout, "pageHeight", None)
     if isinstance(page_w, (int, float)) and isinstance(page_h, (int, float)):
         for label, box in placed_boxes:
             if box[0] < -0.5 or box[1] < -0.5 or box[2] > page_w + 0.5 or box[3] > page_h + 0.5:
@@ -253,6 +351,7 @@ def _collect_layout_preflight(layout) -> dict:
         ],
         "broken_sources": broken,
         "overflow_texts": overflow,
+        "overflow_legends": overflow_legends,
         "text_elements": non_empty_texts,
         "legend_count": len(legends),
         "north_arrows": north_arrows,

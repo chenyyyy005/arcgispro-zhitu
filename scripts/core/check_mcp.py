@@ -275,6 +275,11 @@ def inspect_mcp_status(
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
     if sys.version_info < (3, 10):
         print("ERROR: 需要 Python 3.10+", file=sys.stderr)
         return 1

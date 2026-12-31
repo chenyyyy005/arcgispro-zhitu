@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""使用 ArcGIS Pro CIM V3 为栅格图层分级设色或连续拉伸配色并强制读回校验。
+"""使用 ArcGIS Pro CIM V3 为栅格图层分级设色、连续拉伸或唯一值分类配色并强制读回校验。
 
-支持两种模式：
+支持三种模式：
 - classify（默认）：CIMRasterClassifyColorizer + CIMRasterClassBreak 离散分级设色；
-- stretch：CIMRasterStretchColorizer（MinimumMaximum + useAdvancedLabeling + ≥3 级 stretchClasses）连续色带渲染，避开 'MinMax' 静默变白坑。
+- stretch：CIMRasterStretchColorizer（MinimumMaximum + useAdvancedLabeling + ≥3 级 stretchClasses）连续色带渲染，避开 'MinMax' 静默变白坑；
+- unique：CIMRasterUniqueValueColorizer 离散地类/水体唯一值配色（只写入声明类别，不泄漏 0/20 等裸数字进图例）。
 """
 
 from __future__ import annotations
@@ -485,6 +486,152 @@ def stretch_raster_layer(
     return out_dict
 
 
+_NEG_VALUE_FLAGS = frozenset({"--ticks", "--breaks", "--vmin", "--vmax"})
+
+
+def normalize_cli_argv(argv: list[str] | None) -> list[str] | None:
+    """兼容以负号开头的数值参数（如 --ticks -8,-4,-2,0,2,4,8），避免 argparse 误判为未知短选项。"""
+    if argv is None:
+        return None
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in _NEG_VALUE_FLAGS and i + 1 < len(argv) and argv[i + 1].startswith("-"):
+            nxt = argv[i + 1]
+            # 确认下一个 token 像负数或负数列表（如 -8 / -8,-4,0），而非另一个长选项 --foo
+            if len(nxt) >= 2 and (nxt[1].isdigit() or nxt[1] == "."):
+                out.append(f"{tok}={nxt}")
+                i += 2
+                continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def parse_unique_classes_spec(
+    raw_spec: str = "",
+    json_path: Path | None = None,
+) -> list[dict[str, object]]:
+    """解析唯一值栅格地类规格（支持 --classes '10:林地:#2F7D4F,...' 或 --classes-json，纯标准库可单测）。"""
+    items: list[dict[str, object]] = []
+    if json_path is not None:
+        data = json.loads(Path(json_path).expanduser().resolve(strict=True).read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            for k, v in data.items():
+                if isinstance(v, (list, tuple)) and len(v) >= 2:
+                    lbl, hx = str(v[0]).strip(), str(v[1]).strip()
+                elif isinstance(v, dict):
+                    lbl, hx = str(v.get("label", "")).strip(), str(v.get("color", "")).strip()
+                else:
+                    raise ValueError(f"唯一值字典项格式无效：{k!r} -> {v!r}")
+                if not lbl:
+                    raise ValueError(f"唯一值地类 {k!r} 缺少中文标签")
+                items.append({"value": str(k).strip(), "label": lbl, "rgb": list(parse_hex_color(hx))})
+        elif isinstance(data, list):
+            for entry in data:
+                if not isinstance(entry, dict) or "value" not in entry:
+                    raise ValueError(f"唯一值列表项缺少 value 字段：{entry!r}")
+                lbl = str(entry.get("label", "")).strip()
+                if not lbl:
+                    raise ValueError(f"唯一值地类 {entry['value']!r} 缺少中文标签")
+                hx = str(entry.get("color", "")).strip()
+                items.append({"value": str(entry["value"]).strip(), "label": lbl, "rgb": list(parse_hex_color(hx))})
+        else:
+            raise ValueError("--classes-json 顶层必须为列表或字典")
+    elif raw_spec.strip():
+        for part in raw_spec.split(","):
+            seg = part.strip()
+            if not seg:
+                continue
+            pieces = seg.split(":")
+            if len(pieces) != 3:
+                raise ValueError(f"--classes 每项须为 编码:标签:#RRGGBB：{seg!r}")
+            code, lbl, hx = pieces[0].strip(), pieces[1].strip(), pieces[2].strip()
+            if not code or not lbl:
+                raise ValueError(f"--classes 编码与标签均不能为空：{seg!r}")
+            items.append({"value": code, "label": lbl, "rgb": list(parse_hex_color(hx))})
+    if not items:
+        raise ValueError("unique 模式必须通过 --classes 或 --classes-json 至少声明 1 个地类")
+    return items
+
+
+def unique_raster_layer(
+    lyr,
+    classes_spec: list[dict[str, object]],
+    *,
+    field: str = "Value",
+    nodata_hex: str | None = None,
+    transparency: float = 0.0,
+    rename: str | None = None,
+) -> dict[str, object]:
+    """用 CIMRasterUniqueValueColorizer 设置离散地类唯一值配色（只保留声明类别，杜绝裸数字漏进图例）。"""
+    if arcpy is None or cim is None:
+        raise RuntimeError("必须使用 ArcGIS Pro 内置 ArcPy Python 运行此脚本")
+    if not (0.0 <= transparency <= 100.0):
+        raise ValueError(f"transparency 必须在 [0, 100]：{transparency}")
+    if not classes_spec:
+        raise ValueError("unique 模式至少需要 1 个类别规格")
+
+    sym = lyr.symbology
+    if hasattr(sym, "updateColorizer"):
+        try:
+            sym.updateColorizer("RasterUniqueValueColorizer")
+            lyr.symbology = sym
+        except Exception:
+            pass
+
+    dcim = lyr.getDefinition("V3")
+    colz = cim.CreateCIMObjectFromClassName("CIMRasterUniqueValueColorizer", "V3")
+    if hasattr(colz, "fieldName"):
+        colz.fieldName = field
+    if hasattr(colz, "useDefaultColor"):
+        colz.useDefaultColor = False
+    if hasattr(colz, "isDefaultColorVisible"):
+        colz.isDefaultColorVisible = False
+    colz.noDataColor = _make_cim_rgb(parse_hex_color(nodata_hex), 100.0) if nodata_hex else _make_cim_rgb((255, 255, 255), 0.0)
+
+    grp = cim.CreateCIMObjectFromClassName("CIMRasterUniqueValueGroup", "V3")
+    grp.heading = ""
+    cim_classes = []
+    for sp in classes_spec:
+        cl = cim.CreateCIMObjectFromClassName("CIMRasterUniqueValueClass", "V3")
+        cl.values = [str(sp["value"])]
+        cl.label = str(sp["label"])
+        cl.visible = True
+        rgb = sp["rgb"]
+        cl.color = _make_cim_rgb((int(rgb[0]), int(rgb[1]), int(rgb[2])), 100.0)
+        cim_classes.append(cl)
+    grp.classes = cim_classes
+    colz.groups = [grp]
+    dcim.colorizer = colz
+    if transparency > 0:
+        dcim.transparency = float(transparency)
+    lyr.setDefinition(dcim)
+
+    if rename and rename.strip():
+        lyr.name = rename.strip()
+
+    rb = lyr.getDefinition("V3")
+    rb_colz = getattr(rb, "colorizer", None)
+    rb_type = type(rb_colz).__name__ if rb_colz is not None else "None"
+    rb_classes = [c for g in (getattr(rb_colz, "groups", None) or []) for c in (getattr(g, "classes", None) or [])]
+    if rb_type != "CIMRasterUniqueValueColorizer" or len(rb_classes) != len(classes_spec):
+        raise RuntimeError(
+            f"唯一值栅格读回校验失败：type={rb_type}, 期望 {len(classes_spec)} 类，实得 {len(rb_classes)} 类"
+        )
+
+    return {
+        "layer": lyr.name,
+        "mode": "unique",
+        "field": field,
+        "class_count": len(rb_classes),
+        "classes": [{"values": list(c.values or []), "label": c.label} for c in rb_classes],
+        "transparency": float(getattr(rb, "transparency", 0.0) or 0.0),
+        "verified": True,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         try:
@@ -496,20 +643,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project", required=True, help="可写 .aprx 副本路径")
     parser.add_argument("--map", required=True, help="目标地图名称")
     parser.add_argument("--layer", required=True, help="目标栅格图层名称")
-    parser.add_argument("--mode", choices=("classify", "stretch"), default="classify", help="渲染模式：classify（分级）或 stretch（连续拉伸）")
+    parser.add_argument("--mode", choices=("classify", "stretch", "unique"), default="classify", help="渲染模式：classify（分级）、stretch（连续拉伸）或 unique（唯一值地类）")
     parser.add_argument("--palette", default="imhof_topo", choices=sorted(PALETTES), help="内置柔和/科研色带（默认 imhof_topo）")
-    parser.add_argument("--classes", type=int, default=7, help="classify 模式自动分级数（默认 7，传 --breaks 时忽略）")
+    parser.add_argument("--classes", default="7", help="classify 模式自动分级数（默认 7）；unique 模式可传 '编码:中文名:#RRGGBB,...'")
+    parser.add_argument("--classes-json", default=None, help="unique 模式可选：唯一值类别规格 JSON 文件路径")
     parser.add_argument("--breaks", default="", help="classify 模式可选：逗号分隔手动上界（如 200,400,600,800）")
     parser.add_argument("--vmin", type=float, default=None, help="stretch 模式可选：自定义拉伸下限（不改原始像元统计）")
     parser.add_argument("--vmax", type=float, default=None, help="stretch 模式可选：自定义拉伸上限（不改原始像元统计）")
-    parser.add_argument("--ticks", default="", help="stretch 模式可选：逗号分隔图例刻度（至少 3 个，如 18,21,24,27,30,33,36）")
+    parser.add_argument("--ticks", default="", help="stretch 模式可选：逗号分隔图例刻度（至少 3 个，支持负数如 -8,-4,0,4,8）")
     parser.add_argument("--tick-count", type=int, default=5, help="stretch 模式自动刻度数（默认 5，至少 3）")
     parser.add_argument("--colors", default="", help="可选：逗号分隔十六进制色带（覆盖 --palette）")
     parser.add_argument("--nodata-color", default="", help="可选：NoData 填充色（如 #ECE9E3 区分云/缺测与白纸底，默认透明）")
     parser.add_argument("--transparency", type=float, default=0.0, help="图层透明度 0–100（如 DEM 叠山体阴影用 20）")
     parser.add_argument("--rename", "--display-name", dest="rename", default="", help="可选：同步重命名栅格图层为中文图例标题（如 '高程 (m)'，免另写重命名脚本）")
-    parser.add_argument("--field", default="Value", help="classify 模式分级字段（默认 Value）")
-    args = parser.parse_args(argv)
+    parser.add_argument("--field", default="Value", help="classify / unique 模式字段名（默认 Value）")
+    raw_argv = sys.argv[1:] if argv is None else argv
+    args = parser.parse_args(normalize_cli_argv(raw_argv))
 
     if arcpy is None:
         raise RuntimeError("必须使用 ArcGIS Pro 内置 ArcPy Python 运行此脚本")
@@ -528,11 +677,23 @@ def main(argv: list[str] | None = None) -> int:
         if len(lyrs) != 1:
             raise ValueError(f"栅格图层必须唯一：{args.layer}")
 
-        if args.mode == "stretch":
+        if args.mode == "unique":
+            u_raw = "" if args.classes_json else (args.classes if ":" in str(args.classes) else "")
+            u_specs = parse_unique_classes_spec(u_raw, Path(args.classes_json) if args.classes_json else None)
+            res = unique_raster_layer(
+                lyrs[0],
+                u_specs,
+                field=args.field,
+                nodata_hex=args.nodata_color.strip() or None,
+                transparency=args.transparency,
+                rename=args.rename.strip() or None,
+            )
+        elif args.mode == "stretch":
+            n_stops = int(args.classes) if str(args.classes).strip().isdigit() else 7
             res = stretch_raster_layer(
                 lyrs[0],
                 palette=args.palette,
-                stops=args.classes,
+                stops=n_stops,
                 vmin=args.vmin,
                 vmax=args.vmax,
                 n_ticks=args.tick_count,
@@ -543,10 +704,11 @@ def main(argv: list[str] | None = None) -> int:
                 rename=args.rename.strip() or None,
             )
         else:
+            n_cls = int(args.classes)
             res = classify_raster_layer(
                 lyrs[0],
                 palette=args.palette,
-                classes=args.classes,
+                classes=n_cls,
                 manual_uppers=manual_uppers,
                 custom_hexes=custom_hexes,
                 field=args.field,

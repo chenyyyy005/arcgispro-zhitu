@@ -37,9 +37,13 @@
 | 南北狭长研究区、竖屏汇报或报告插页 | `a4_portrait` | 暖米白纸底竖版、顶部主图 + 底部紧凑信息栏 |
 | 多框层级区位联图 / 折点图则 / 城市海报 | `scripts/location/`、`vertex_export/`、`poster_theme/` | 按专项工作流独立装配 |
 
-- 高频空间前处理（CSV 转点投影与按属性拆层、2 万+ 密集路网按 SQL 提纯、DEM 投影与山体阴影生成）优先调用 `scripts/core/prep_layers.py`（子命令 `csv-points` / `extract` / `hillshade`），自动写入项目内安全 `work.gdb` 并回显精确计数。
-- 矢量图层批量配色、空心描边、面/线双层外框（`--casing`，线要素自动开启 `CIMSymbolLayerDrawing` 消除短线段接头珠串感）、图层叠置顺序和跨坐标系自动投影统一走 `scripts/symbology/vector_symbols.py`；栅格支持离散分级与连续拉伸两种模式（`scripts/symbology/classify_raster.py --mode classify|stretch`，内置 8 套地形/发散/风险色带、`--rename` 直接写图例中文标题、`--nodata-color` 与叠山影透明度 `--transparency`），尽量不手写整段 CIM V3。
-- 草图迭代重建版面直接给 `build_editorial_layout.py` 加 `--overwrite-layout`；可用 `--margin-ratio` 微调自动比例尺留白、`--label-where` 按 SQL 筛选标注（不挖面洞）、`--accent-color` 在同系列多图间切换主题强调色（保持画布与主图框完全对齐）。
+- **中文版式意图直译表（禁止手写 `changePageSize` 手工挪元素）**：
+  - 「图在左、图例在右」→ 直接传 `--legend-pos right`（学术经纬网选 `--preset journal_a4_landscape`，杂志侧栏选 `--preset sidebar_a4_landscape`）
+  - 「图在上、图例在下」→ 直接传 `--legend-pos bottom`（学术底栏多栏图例选 `--preset journal_bottom_legend`，杂志竖版选 `--preset a4_portrait`）
+  - 「换 16:9 宽屏 / A3 / 竖版 / 自定义毫米画幅」→ 直接传 `--page-size 16x9|a3|a3_portrait|180x128` + `--overwrite-layout`，脚本自动按画幅参数化重算全部防重叠坐标。
+- 高频空间前处理（CSV 转点、密集路网 SQL 提纯、DEM 投影山影、Excel/CSV 挂接、城际 OD 矩阵去重分档建线）统一走 `scripts/core/prep_layers.py`（`csv-points` / `extract` / `hillshade` / `table-join` / `od-lines`）。
+- 矢量单符号配色、空心描边、面/线双层外框（`--casing`，线要素自动开启 `CIMSymbolLayerDrawing`）、图层顺序与自动投影走 `scripts/symbology/vector_symbols.py`；矢量 S3 统计分级设色走 `scripts/symbology/classify_vector.py`（锁定 `normalizationType='Nothing'` 与 `valueExpressionInfo=None` 防空心白图）；栅格分级、连续拉伸与离散地类唯一值配色走 `scripts/symbology/classify_raster.py --mode classify|stretch|unique`（`unique` 模式只保留声明地类，杜绝裸数字编码漏进图例），零手写 CIM V3。**注意**：对图层使用 `--rename` 改名后，后续 `build_editorial_layout.py` 的 `--focus-layer`、`--legend-include`、`--legend-order` 须传改后的新图层名。
+- 草图迭代重建版面直接给 `build_editorial_layout.py` 加 `--overwrite-layout`；指北针默认 `--north-corner auto` 自动避开研究区主体落到留白角；默认自动清除 `Blank.aprx` 模板残留的 `Topographic` 底图（需要保留时加 `--keep-basemap`）；`--outer-mask` 在学术预设下自动用纯白柔雾、杂志预设用暖米白柔雾；可用 `--margin-ratio` 微调自动比例尺留白、`--label-where` 按 SQL 筛选标注（不挖面洞）、`--accent-color` 在同系列多图间切换主题强调色（保持画布与主图框完全对齐）。
 
 ## 视觉层级与执行提醒
 

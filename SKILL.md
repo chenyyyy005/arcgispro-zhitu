@@ -4,7 +4,7 @@ description: "ArcGIS Pro 空间分析与出版级制图工作流：数据盘点�
 license: GPL-3.0
 compatibility: "Windows + ArcGIS Pro 3.x（已实测 3.7，含 ArcPy Python 3.x）；执行本地 ArcGIS Pro 任务时优先引导安装并接入 arcgis-pro-bridge MCP（需 Python 3.11+ 与 uv），用户选择跳过时可零配置自动探测并降级直连本机 ArcPy（可选独立复查脚本 scripts/core/check_runtime.py 另需 Python mcp 包）。macOS/Linux 不支持本地 ArcPy，纯配置与底图 .lyrx 生成脚本支持 Python 3.10+。需要在线底图时依赖外网与对应服务 Key（优先读本机环境变量，不写入 Skill）。"
 metadata:
-  version: "1.3.0"
+  version: "1.4.0"
 ---
 
 # ArcGIS Pro 工作流与制图
@@ -46,10 +46,10 @@ metadata:
 4. **图目分析与开工确认（制图类必经闸门）**：进入制图前先列出拟出图清单（张数、主题、图型、坐标系、版式与输出位置），确认默认单图独立成图或按需采用学术多子图/指定模板。**若用户已明确指令“直接开始制图/不要停在确认”**，简要汇报清单后直接开工；否则在此停住等待确认。
 5. **副本保护与分析处理**：原始工程与原始数据默认只读。先 `saveACopy` 创建可写工程副本，关闭原引用再重新打开副本；需要改写字段或几何时先复制要素到工作 GDB。优先使用结构化空间工具，其余走显式工程路径的 ArcPy，不在后台使用 `CURRENT` 或 `activeView`。
 6. **符号、标注与布局装配（优先调用脚手架）**：按 [制图规范与自检](references/cartographic-standards.md) 与 [图型与布局](references/cartography-guide.md) 选型配色（涉中国国界须采用自然资源部最新标准底图），避免从零手写大段 CIM V3：
-   - 空间前处理（CSV 经纬度转点投影与拆层、密集路网按 SQL 提纯、DEM 投影生山影）用 `scripts/core/prep_layers.py`（`csv-points` / `extract` / `hillshade`），减少胶水代码。
-   - 矢量符号（含面/线双层外框与道路符号图层连贯绘制）、图层顺序与跨坐标系自动投影用 `scripts/symbology/vector_symbols.py`，栅格分级/拉伸与改名用 `scripts/symbology/classify_raster.py`（`--mode classify|stretch`、`--rename`）。
-   - 版面装配用 `scripts/core/build_editorial_layout.py`（**论文/遥感实验**选 `journal_a4_landscape` 或 `journal_bottom_legend` 配经纬网；**规划汇报/展示**选 `sidebar_a4_landscape` 或 `a4_portrait`），支持 `--overwrite-layout` 迭代重建、`--label-where` SQL 过滤标注、`--accent-color` 同系列换色与 `--work-gdb` 隔离。
-   - 活比例尺精修用 `scripts/core/setup_scalebar.py`，图例去噪、同行对齐与连续色带保护用 `scripts/core/clean_legend.py`（自动保留 `vector_symbols.py` 写入的中文标签）；手写 CIM 前先读 [Pro CIM 铁律](references/cartography/pro-cim-gotchas.md)。
+   - 空间前处理（CSV 转点、密集路网 SQL 提纯、DEM 山影、Excel/CSV 挂接、OD 矩阵分档建线）用 `scripts/core/prep_layers.py`（`csv-points` / `extract` / `hillshade` / `table-join` / `od-lines`）。
+   - 矢量单符号（含面/线双层外框与道路连贯绘制）用 `scripts/symbology/vector_symbols.py`，矢量分级设色（S3）用 `scripts/symbology/classify_vector.py`，栅格分级与连续拉伸用 `scripts/symbology/classify_raster.py`（`--mode classify|stretch`、`--rename`）。
+   - 版面装配用 `scripts/core/build_editorial_layout.py`（学术经纬网选 `journal_a4_landscape` / `journal_bottom_legend`，杂志侧栏选 `sidebar_a4_landscape` / `a4_portrait`）；「图在左图例在右」直传 `--legend-pos right`、「图在上图例在下」传 `--legend-pos bottom`，换 A3/16:9/自定义画幅传 `--page-size` 配合 `--overwrite-layout`，禁止手写 `changePageSize` 挪元素。
+   - 活比例尺精修用 `scripts/core/setup_scalebar.py`，图例去噪、均衡分栏与连续色带保护用 `scripts/core/clean_legend.py`；手写 CIM 前先读 [Pro CIM 铁律](references/cartography/pro-cim-gotchas.md)。
 7. **最小验收草图与过程留痕**：先导出低分辨率草图（推荐 100–150 dpi，排查溢出可加 `--allow-overflow`）并内嵌查看（禁止启动桌面 GUI 键鼠接管工具），保存过程截图留痕。只修草图暴露的问题，避免草图阶段反复输出大图。
 8. **硬红线预检与终稿导出**：运行 `scripts/core/export_layout.py --preflight-only --strict-carto` 检查断链、文本溢出、比例尺整刻度/单位、图例噪声/错位与元素碰撞，再对照 [制图规范与自检](references/cartographic-standards.md) 逐条核验。硬红线任一项不通过不交付终稿，修复复检后按交付用途导出（屏显/汇报 150–300 dpi，印刷/投稿 300–600 dpi 或矢量 PDF），并从交付目录复开工程核查可迁移性。
 
