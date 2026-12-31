@@ -2,7 +2,7 @@
      width="1200" height="340" viewBox="0 0 1200 340"
      role="img" aria-labelledby="title desc">
   <title id="title">arcgispro-zhitu 四阶段副本隔离制图流程</title>
-  <desc id="desc">Clean static four-stage workflow diagram showing environment check and MCP dependency setup, map plan approval and copy isolation, ArcPy cartography assembly, and preflight-gated export.</desc>
+  <desc id="desc">Clean static four-stage workflow diagram showing zero-config ArcPy discovery and inventory, map plan approval and copy isolation, ArcPy cartography assembly, and preflight-gated export.</desc>
 
   <defs>
     <style>
@@ -68,7 +68,7 @@
 
   <g id="wf-header" transform="translate(52, 58)">
     <text x="0" y="0" class="mono kicker">WORKFLOW · COPY-SAFE PIPELINE</text>
-    <text x="1096" y="0" text-anchor="end" class="sans subtitle">MCP 前置引导 · 原工程只读 · 预检拦截断链与溢出</text>
+    <text x="1096" y="0" text-anchor="end" class="sans subtitle">零配置探测 ArcPy · 原工程只读 · 预检拦截断链与溢出</text>
     <line x1="0" y1="18" x2="1096" y2="18" stroke="#2C3036" stroke-opacity="0.10" stroke-width="1"/>
   </g>
 
@@ -79,11 +79,11 @@
     <text x="0" y="2" class="sans step-num">01</text>
     <circle cx="10" cy="28" r="10" fill="#F8F6F0"/>
     <circle cx="10" cy="28" r="5.5" fill="#F8F6F0" stroke="#965336" stroke-width="2.2"/>
-    <text x="0" y="68" class="sans step-title">自检与装依赖</text>
-    <text x="0" y="100" class="sans step-body">引导接入 MCP 与可选包</text>
-    <text x="0" y="128" class="sans step-body">探测 ArcPy 并盘点数据</text>
+    <text x="0" y="68" class="sans step-title">环境探测与盘点</text>
+    <text x="0" y="100" class="sans step-body">自动定位本机 ArcPy</text>
+    <text x="0" y="128" class="sans step-body">盘点图层字段与坐标系</text>
     <rect x="0" y="150" width="196" height="28" rx="6" fill="#EFECE3"/>
-    <text x="98" y="168" text-anchor="middle" class="mono pill-text">setup_dependencies.py</text>
+    <text x="98" y="168" text-anchor="middle" class="mono pill-text">load_local_config.py</text>
   </g>
 
   <g id="stage-2" transform="translate(326, 114)">

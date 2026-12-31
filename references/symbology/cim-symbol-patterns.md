@@ -1,9 +1,8 @@
 # CIM 符号模式
 
-仅在完整 stylx、渲染器深拷贝或颜色模型排错时读取。运行通道统一为
-arcgis-pro-bridge.execute_arcpy_code，传入明确 project_path；代码使用桥接器注入的
-arcgis_project，不使用 CURRENT、activeMap 或旧 run_arcpy 接口。ArcGIS Pro 3.x
-统一使用 CIM V3。
+仅在完整 stylx、渲染器深拷贝或颜色模型排错时读取。运行通道统一为本机 ArcGIS Pro
+内置 ArcPy Python，显式打开工程副本 `arcpy.mp.ArcGISProject(r"<工程副本绝对路径.aprx>")`，
+不使用 `CURRENT` 或 `activeMap`。ArcGIS Pro 3.x 统一使用 CIM V3。
 
 ## 可靠规则
 

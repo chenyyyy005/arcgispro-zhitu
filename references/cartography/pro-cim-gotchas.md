@@ -52,7 +52,7 @@ Pro 检测到定义变化后自动刷新地图。
 | 图表叠加 (S4) | `CIMChartRenderer` | 内置未覆盖，需 CIM |
 | RGB 多波段 (S7) | `CIMRasterRGBColorizer` | 内置未覆盖，需 CIM |
 
-> **决策原则：原生接口/结构化工具能做的不要手写 CIM。** 只有常规接口未覆盖的渲染器（上表后 5 行）才用 ArcPy + CIM。
+> **决策原则：配套脚手架或 ArcPy 原生接口能做的不要手写 CIM。** 只有常规接口未覆盖的渲染器（上表后 5 行）才用 ArcPy + CIM。
 
 ---
 
@@ -63,7 +63,7 @@ Pro 检测到定义变化后自动刷新地图。
 ```python
 import arcpy, copy
 
-aprx = arcgis_project
+aprx = arcpy.mp.ArcGISProject(r"<工程副本绝对路径.aprx>")
 maps = [item for item in aprx.listMaps() if item.name == "主图"]
 if len(maps) != 1:
     raise ValueError("目标地图必须唯一")
@@ -101,7 +101,7 @@ print("[OK] 比例符号渲染器已设置，字段: votes")
 ```python
 import arcpy, json
 
-aprx = arcgis_project
+aprx = arcpy.mp.ArcGISProject(r"<工程副本绝对路径.aprx>")
 maps = [item for item in aprx.listMaps() if item.name == "主图"]
 if len(maps) != 1:
     raise ValueError("目标地图必须唯一")

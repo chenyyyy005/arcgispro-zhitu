@@ -4,8 +4,8 @@ apply_theme.py
 ==============
 把海报级艺术化主题配色应用到指定 ArcGIS Pro 工程的已有图层上。
 
-通过 arcgis-pro-bridge 的 execute_arcpy_code 导入调用，工程对象使用桥接器注入的
-arcgis_project；也可用 ArcGIS Pro Python 直接执行，传入工程路径和 JSON 配置。
+使用 ArcGIS Pro 内置 ArcPy Python 直接执行，传入工程副本路径和 JSON 配置；
+也可在脚本中导入调用，传入已打开的 ArcGISProject 对象。
 
 命令行示例：
     python apply_theme.py <path-to-project-copy.aprx> '{"theme":"noir","background":true,"layers":[

@@ -18,7 +18,7 @@
 - [工具签名速查（实测 Pro 3.4 / arcpy 3.4.3）](#工具签名速查实测-pro-34--arcpy-343)
 
 制图中"生成新栅格/新图层"的分析步骤用 ArcPy 执行本文件中的模板。
-**符号化（给已有图层上色）优先用结构化工具或原生符号接口**，
+**符号化（给已有图层上色）优先用配套符号脚本或 ArcPy 原生符号接口**，
 **生成新数据（插值/密度/热点/地形）用本文件的 ArcPy 模板**。
 
 > 所有模板已按 Pro 3.4 (arcpy 3.4.3) 实测的工具签名校准。参数名以 `_sa` 后缀的内部签名为准。
@@ -31,7 +31,7 @@
 
 ```python
 import arcpy
-aprx = arcgis_project  # 独立脚本中改用 arcpy.mp.ArcGISProject(r"<工程副本绝对路径.aprx>")
+aprx = arcpy.mp.ArcGISProject(r"<工程副本绝对路径.aprx>")
 maps = [item for item in aprx.listMaps() if item.name == "主图"]
 if len(maps) != 1:
     raise ValueError("目标地图必须唯一")

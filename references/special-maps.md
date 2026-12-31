@@ -10,11 +10,11 @@
 
 - 详细面板规格按需查阅：[区位图规格](location/map-specs.md)。
 - 样式模板资源（只读复用，不改安装目录原件）：`assets/location/boundary_dash_template.lyrx`、`assets/location/highlight_village_template.lyrx`。公开版不包含自带特定地区路径的 `.pagx` 布局文件，三面板区位图布局请在本地工程副本按规格自建或导入本地自备 `.pagx`。
-- 历史脚本位于 `scripts/location/`（`calc_extents.py`、`build_map1.py`、`build_map2.py`、`build_map3.py`、`build_layout.py`、`county_border_style.py`、`find_dem.py`、`relief_dem.py`、`make_dem_legend_png.py`、`verify_tdt_key.py`）。注意其中部分脚本使用 `CURRENT` 活动工程，后台 Bridge 模式下不要直接强跑 `CURRENT` 脚本，应复用其算法并用显式工程副本 ArcPy 执行。
+- 历史脚本位于 `scripts/location/`（`calc_extents.py`、`build_map1.py`、`build_map2.py`、`build_map3.py`、`build_layout.py`、`county_border_style.py`、`find_dem.py`、`relief_dem.py`、`make_dem_legend_png.py`、`verify_tdt_key.py`）。注意其中部分脚本使用 `CURRENT` 活动工程，后台脚本模式下不要直接强跑 `CURRENT` 脚本，应复用其算法并用显式工程副本 ArcPy 执行。
 
 执行要点：
 1. 核实行政区代码与隶属关系，同名乡镇/村用代码区分；单/双面板不硬套三面板模板。
-2. 三面板可用 `arcgis_project.importDocument("<本地自备区位图.pagx>")` 导入副本或在副本内新建三图框布局，先建好目标地图与 CRS 再绑定 `mf.map = target_map`，替换真实标题与范围。
+2. 三面板可用 `aprx.importDocument("<本地自备区位图.pagx>")` 导入副本或在副本内新建三图框布局，先建好目标地图与 CRS 再绑定 `mf.map = target_map`，替换真实标题与范围。
 3. 明确需要地形时，先校验 DEM 原始像元、垂直单位与有效覆盖再生成断点图例图片并绑定（若模板内图片元素 `图例_高程` 含占位路径，务必重连到本次生成的 PNG 或在不需 DEM 时隐藏/移除），不硬写固定分辨率（如不默认声称 30 m）。
 
 ## 二、重点地块折点图则批量出图

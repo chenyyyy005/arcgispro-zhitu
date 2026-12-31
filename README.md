@@ -2,7 +2,7 @@
   <img src="./assets/readme/hero.svg" width="100%" alt="arcgispro-zhitu — ArcGIS Pro 空间分析与制图 Skill">
 </p>
 
-这是一个用于 **ArcGIS Pro 3.x 和 ArcPy** 的空间分析与制图 Skill。启用时会先检查本机和客户端的 ArcGIS Pro MCP 状态，再自动定位本机 ArcPy 并复制出可写的工程副本，通过内置的 CSV/路网/山影/表挂接/OD 流线前处理、矢量单符号与 S3 分级、栅格分级与连续拉伸、参数化多画幅多风格布局、活比例尺与图例均衡分栏脚本完成制图；导出前还会自动检查图层断链、文本与图例溢出、分级归一化失效、元素碰撞以及比例尺和图例细节，减少改坏原工程和反复返工的情况。
+这是一个用于 **ArcGIS Pro 3.x 和 ArcPy** 的空间分析与制图 Skill。启用后直接自动定位本机 ArcPy 并复制出可写的工程副本，通过内置的 CSV/路网/山影/表挂接/OD 流线前处理、矢量单符号与 S3 分级、栅格分级与连续拉伸/地类唯一值、参数化多画幅多风格布局、活比例尺与图例均衡分栏脚本完成制图；导出前还会自动检查图层断链、文本与图例溢出、分级归一化失效、元素碰撞以及比例尺和图例细节，减少改坏原工程和反复返工的情况。
 
 ## 安装
 
@@ -17,32 +17,26 @@
 
 > 注意：公开仓库里不含带个人路径或特定地区的 `.pagx` 布局文件。如果要运行区位图或地块折点批量出图脚本，请先在本地工程副本里准备好对应名称的布局，命名规则见 [`references/special-maps.md`](./references/special-maps.md)。
 
-## 安装依赖
+## 运行前提
 
-在本地运行 ArcGIS Pro 分析或制图时，推荐搭配开源的 [`ArcGIS-Pro-Bridge-MCP-Server`](https://github.com/Sangwxx/ArcGIS-Pro-Bridge-MCP-Server)（MIT 协议）。每次启用本 Skill 时，会先用 `scripts/core/check_mcp.py` 检查本机和当前客户端的 MCP 状态：已挂载就直接做连通核验；本机已安装但未生效会提醒写入配置或重启客户端；还没装则会先给出只读安装计划，等你确认后再安装（也可以选择跳过，改用本机 ArcPy 运行）。
+本 Skill 直接调用本机 ArcGIS Pro 自带的 `arcgispro-py3` 环境运行，不需要额外部署桥接服务，也不改动 ArcGIS Pro 的默认只读 conda 环境。
 
-- **基础环境**：Windows、ArcGIS Pro 3.x（自带 `arcpy`）、`git`、Python 3.11+ 和 `uv`
-- **按需安装的 Python 包**：只有用 `make_dem_legend_png.py` 导出 DEM 图例时才需要 `Pillow`；只有单独跑 `check_runtime.py` 复查连接时才需要 `mcp`（装好 MCP 后也可以直接复用它的 `.venv`）
+- **基础环境**：Windows 与已激活的 ArcGIS Pro 3.x（自带 `arcpy` 与 `numpy`）。
+- **按需可选包**：仅在使用 `scripts/location/make_dem_legend_png.py` 导出区位图 DEM 图例时需要 `Pillow`；其余空间分析、专题制图、预检和导出脚本只依赖 ArcPy 与 Python 标准库。
+- **离线自检脚本**：配置探测与在线底图 `.lyrx` 生成脚本仅使用 Python 3.10+ 标准库，不需要打开 ArcGIS Pro。
 
-可以先检查状态并预览安装计划，确认没问题后再执行：
+先确认本机 ArcPy 路径是否已自动识别：
 
 ```text
-# 1. 只读检测本机与客户端的 MCP 状态（可选加 --probe 实测连通）
-py -3 scripts/core/check_mcp.py
-
-# 2. 若未安装，只读检查环境并生成安装计划和客户端配置（不改动系统）
-py -3 scripts/core/setup_dependencies.py --mcp-dir "<MCP安装目录>"
-
-# 3. 确认后执行安装并自动复查（需要可选包时加上 --optional pillow,mcp）
-py -3 scripts/core/setup_dependencies.py --mcp-dir "<MCP安装目录>" --apply
+py -3 scripts/core/load_local_config.py --check
 ```
 
-安装完成后，把输出里的 `client_config_snippets` 写进你的 AI 客户端 MCP 配置并重启，再调用 `ping` 和 `health_check` 确认连通。手动安装命令、不同客户端的配置格式以及找不到 `uv` 时的处理办法，详见 [`references/runtime-and-config.md`](./references/runtime-and-config.md)。
+自定义非默认安装路径及详细运行约束见 [`references/runtime-and-config.md`](./references/runtime-and-config.md)。
 
 ## 工作流程
 
 <p align="center">
-  <img src="./assets/readme/workflow.svg" width="100%" alt="arcgispro-zhitu 工作流程：检测 MCP 与安装依赖、确认图目并建立工程副本、分析配色与加底图、导出前检查与出图">
+  <img src="./assets/readme/workflow.svg" width="100%" alt="arcgispro-zhitu 工作流程：环境探测与盘点、确认图目并建立工程副本、分析配色与加底图、预检与按需导出">
 </p>
 
 ## 会产出什么
@@ -71,7 +65,7 @@ py -3 scripts/core/setup_dependencies.py --mcp-dir "<MCP安装目录>" --apply
 | --- | --- |
 | Windows + ArcGIS Pro 3.x | **已支持**（已在 Windows + ArcGIS Pro 3.7 内置 ArcPy 上实测；其他 3.x 版本预期兼容，尚未逐一实机验证） |
 | macOS / Linux | **不支持本地 ArcPy**（ArcGIS Pro 仅提供 Windows 版）；配置检查与 `.lyrx` 底图生成脚本使用 Python 3.10+ 标准库（非 Windows 平台待实机验证） |
-| 运行通道 | 启用时自动检测 `arcgis-pro-bridge` MCP 状态，未安装则引导安装；选择跳过时，可直接调用本机 ArcPy Python |
+| 运行通道 | 零配置自动探测并直连本机 ArcGIS Pro 内置 ArcPy Python |
 | AI 客户端 | 不绑定特定客户端，不支持子 Agent 的环境也能单独跑完流程 |
 
 ## 隐私与适用范围
@@ -83,10 +77,8 @@ py -3 scripts/core/setup_dependencies.py --mcp-dir "<MCP安装目录>" --apply
 ## 自检与常见问题
 
 ```text
-# 离线自检（不需要打开 ArcGIS Pro，含 56 条纯标准库属性测试）
-py -3 scripts/core/check_mcp.py
+# 离线自检（不需要打开 ArcGIS Pro，含 47 条纯标准库属性测试）
 py -3 scripts/core/load_local_config.py --check
-py -3 scripts/core/setup_dependencies.py
 py -3 scripts/basemap/generate_basemap_lyrx.py --list
 py -3 -m unittest discover -s tests -v
 
@@ -98,8 +90,6 @@ py -3 -m unittest discover -s tests -v
 <summary>常见问题排查（点击展开）</summary>
 
 - **没找到 ArcPy Python**：先跑 `load_local_config.py --check` 看看识别到的路径；非标准安装目录或克隆的 conda 环境，可以设置 `ARCGIS_PRO_PYTHON` 环境变量指定解释器。
-- **本机已装好 MCP 但客户端没生效**：运行 `py -3 scripts/core/check_mcp.py --mcp-dir "<MCP安装目录>"`；如果返回 `installed_not_mounted`，把输出的配置片段写入客户端并重启即可，也可以用 MCP 的 `.venv` Python 加上 `--probe` 单独测试服务端连通。
-- **客户端启动不了 `arcgis-pro-bridge` MCP**：Windows 桌面客户端有时读不到用户 PATH 里的 `uv`，可以改成用仓库根目录的 `start-mcp-server.bat` 或 `.venv\Scripts\python.exe` 绝对路径启动，具体配置见 `references/runtime-and-config.md`。
 - **天地图白屏或报 `403`（`301012`）**：去天地图控制台把 Key 类型从「浏览器端」改成「服务器端」，再用不带 `User-Agent` 的单瓦片请求复测。
 - **Esri 报 SSL 错误或 Wayback 白屏**：统一用 `server.arcgisonline.com` 域名，Wayback 直接用 `load_wayback_history.py` 生成的默认 XYZ 瓦片 `.lyrx`。
 - **`.stylx` 里的字符标记显示成方块**：查看符号引用的 `fontFamilyName`，补装对应字体后重新打开工程。
